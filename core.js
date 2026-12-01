@@ -1,0 +1,471 @@
+/* ===== СӨЖ №3, 15-нұсқа: APF, VFH, Bug2 — симуляция ядросы (DOM-сыз) ===== */
+const NAV = (() => {
+  const TAU = Math.PI * 2, D2R = Math.PI / 180;
+  const wrap = a => { a = (a + Math.PI) % TAU; if (a < 0) a += TAU; return a - Math.PI; };
+  const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+  const hyp = Math.hypot;
+
+  function rng(seed) { // mulberry32
+    let s = seed >>> 0;
+    const u = () => { s = (s + 0x6D2B79F5) >>> 0; let t = s; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+    u.gauss = () => { let a = 0; while (a === 0) a = u(); return Math.sqrt(-2 * Math.log(a)) * Math.cos(TAU * u()); };
+    return u;
+  }
+
+  /* ---------- Робот: 4WD, skid-steer, ESP32 + L298N + 5×HC-SR04 ---------- */
+  const ROBOT = {
+    R: 0.17,          // қоршаушы шеңбер радиусы, м (шасси 0.26 × 0.20 м)
+    r: 0.0325,        // дөңгелек радиусы, м
+    b: 0.17,          // сол/оң дөңгелек жұптары арасы, м
+    vmax: 0.45, wmax: 2.6, amax: 0.9, alpha: 7.0,
+    sonar: [-90, -45, 0, 45, 90].map(a => a * D2R),
+    sonarOff: 0.11,   // сенсор центрден қашықтығы
+    range: 4.0, rmin: 0.02, cone: 15 * D2R
+  };
+  const W = 10, H = 7;
+
+  /* ---------- Орталар ---------- */
+  const rect = (x0, y0, x1, y1) => ({ t: 'r', x0, y0, x1, y1 });
+  const circ = (x, y, r) => ({ t: 'c', x, y, r });
+  const border = [rect(0, 0, W, 0.1), rect(0, H - 0.1, W, H), rect(0, 0, 0.1, H), rect(W - 0.1, 0, W, H)];
+
+  function orchard() {
+    const o = [];
+    const rows = [1.6, 3.0, 4.4, 5.8];
+    rows.forEach((y, ri) => {
+      for (let i = 0; i < 6; i++) {
+        if ((ri === 1 && i === 3) || (ri === 2 && i === 1) || (ri === 3 && i === 5)) continue; // бос орындар
+        const x = 2.0 + i * 1.2 + (ri % 2) * 0.45;
+        o.push(circ(x, y + ((i * 7 + ri * 3) % 5 - 2) * 0.04, 0.15 + ((i + ri) % 3) * 0.025));
+      }
+    });
+    o.push(rect(4.6, 6.35, 5.8, 6.9)); // сарай
+    o.push(rect(8.9, 2.2, 9.5, 2.8)); // жәшік
+    return o;
+  }
+
+  const MAPS = {
+    S1: {
+      name: 'Өндірістік қойма', short: 'Қойма',
+      desc: 'Сөрелер, өткелдер, статикалық жүк қораптары',
+      start: { x: 0.8, y: 0.8, th: 0.3 }, goal: { x: 9.2, y: 6.2 },
+      obs: [rect(2.0, 1.6, 5.5, 2.0), rect(4.5, 3.3, 8.4, 3.7), rect(1.5, 4.9, 5.5, 5.3),
+            rect(7.6, 4.9, 8.0, 6.0), rect(8.4, 1.0, 9.1, 1.6), rect(0.5, 3.9, 1.1, 4.4), rect(6.3, 0.1, 6.9, 0.7)],
+      movers: [
+        { r: 0.22, a: { x: 2.5, y: 2.65 }, b: { x: 8.0, y: 2.65 }, v: 0.35 },
+        { r: 0.22, a: { x: 6.6, y: 4.1 }, b: { x: 6.6, y: 6.5 }, v: 0.3 },
+        { r: 0.2, a: { x: 1.6, y: 4.1 }, b: { x: 5.0, y: 4.1 }, v: 0.28 }
+      ]
+    },
+    S2: {
+      name: 'Ауыл шаруашылығы: бақ', short: 'Бақ',
+      desc: 'Ағаш қатарлары, ашық кеңістік, құрылымдалмаған орта',
+      start: { x: 0.7, y: 0.7, th: 0.5 }, goal: { x: 9.2, y: 6.2 },
+      obs: orchard(),
+      movers: [
+        { r: 0.24, a: { x: 1.4, y: 2.3 }, b: { x: 8.8, y: 2.3 }, v: 0.4 },
+        { r: 0.24, a: { x: 8.8, y: 3.7 }, b: { x: 1.4, y: 3.7 }, v: 0.35 },
+        { r: 0.22, a: { x: 4.0, y: 5.1 }, b: { x: 9.0, y: 5.1 }, v: 0.3 }
+      ]
+    },
+    S3: {
+      name: 'U-тұзақ және тар өткел', short: 'Тар өткел',
+      desc: 'Мақсатқа қараған U-тұзақ, 1,0 м өткел, күрделі қозғалыс',
+      start: { x: 1.0, y: 3.5, th: 0 }, goal: { x: 9.0, y: 3.5 },
+      obs: [rect(5.0, 2.4, 5.25, 4.6), rect(3.6, 4.35, 5.25, 4.6), rect(3.6, 2.4, 5.25, 2.65),
+            rect(6.9, 0.1, 7.2, 3.0), rect(6.9, 4.0, 7.2, 6.9), rect(1.8, 0.6, 2.8, 1.1), rect(1.6, 5.9, 2.8, 6.4)],
+      movers: [
+        { r: 0.22, a: { x: 6.1, y: 0.8 }, b: { x: 6.1, y: 6.2 }, v: 0.4 },
+        { r: 0.2, a: { x: 8.1, y: 1.2 }, b: { x: 8.1, y: 5.8 }, v: 0.3 },
+        { r: 0.2, a: { x: 2.4, y: 2.0 }, b: { x: 2.4, y: 5.0 }, v: 0.25 }
+      ]
+    }
+  };
+
+  /* ---------- Геометрия ---------- */
+  function rayRect(ox, oy, dx, dy, o) {
+    let tmin = 0, tmax = 1e9;
+    if (Math.abs(dx) < 1e-12) { if (ox < o.x0 || ox > o.x1) return Infinity; }
+    else { let t1 = (o.x0 - ox) / dx, t2 = (o.x1 - ox) / dx; if (t1 > t2) [t1, t2] = [t2, t1]; tmin = Math.max(tmin, t1); tmax = Math.min(tmax, t2); }
+    if (Math.abs(dy) < 1e-12) { if (oy < o.y0 || oy > o.y1) return Infinity; }
+    else { let t1 = (o.y0 - oy) / dy, t2 = (o.y1 - oy) / dy; if (t1 > t2) [t1, t2] = [t2, t1]; tmin = Math.max(tmin, t1); tmax = Math.min(tmax, t2); }
+    return tmax >= tmin ? tmin : Infinity;
+  }
+  function rayCirc(ox, oy, dx, dy, c) {
+    const fx = ox - c.x, fy = oy - c.y, b = fx * dx + fy * dy, cc = fx * fx + fy * fy - c.r * c.r;
+    const disc = b * b - cc; if (disc < 0) return Infinity;
+    const s = Math.sqrt(disc), t = -b - s; if (t >= 0) return t; return -b + s >= 0 ? 0 : Infinity;
+  }
+  function distRect(x, y, o) { const dx = Math.max(o.x0 - x, 0, x - o.x1), dy = Math.max(o.y0 - y, 0, y - o.y1); return hyp(dx, dy); }
+  const distObs = (x, y, o) => o.t === 'r' ? distRect(x, y, o) : hyp(x - o.x, y - o.y) - o.r;
+
+  /* ---------- Эталондық тор карта (IoU үшін) ---------- */
+  const REF = {};
+  function refGrid(key, obs, gs, gw, gh) {
+    if (REF[key]) return REF[key];
+    const g = new Uint8Array(gw * gh);
+    for (let cy = 0; cy < gh; cy++) for (let cx = 0; cx < gw; cx++) {
+      const x = (cx + 0.5) * gs, y = (cy + 0.5) * gs;
+      for (const o of obs) if (distObs(x, y, o) <= gs * 0.5) { g[cy * gw + cx] = 1; break; }
+    }
+    return (REF[key] = g);
+  }
+
+  /* ---------- Симуляция ---------- */
+  const DEFAULTS = {
+    apf: { katt: 1.0, krep: 0.15, d0: 0.4, escape: false },
+    vfh: { tau: 3.0, win: 1.4, smax: 16, safety: 0.08 },
+    bug: { dw: 0.25, dhit: 0.4 },
+    common: { vmax: 0.4, noise: 0.015, moverSpeed: 1.0 }
+  };
+
+  class Sim {
+    constructor(cfg) {
+      this.cfg = cfg;
+      const m = MAPS[cfg.map];
+      this.map = m;
+      this.dt = 0.05; this.t = 0; this.tmax = cfg.tmax || 150;
+      this.rand = rng(cfg.seed || 1);
+      this.p = Object.assign({}, DEFAULTS[cfg.algo], (cfg.params || {})[cfg.algo]);
+      this.c = Object.assign({}, DEFAULTS.common, (cfg.params || {}).common);
+      this.goal = Object.assign({}, cfg.goal || m.goal);
+      const s = cfg.start || m.start;
+      this.rb = { x: s.x, y: s.y, th: s.th ?? Math.atan2(this.goal.y - s.y, this.goal.x - s.x), v: 0, w: 0, wl: 0, wr: 0 };
+      this.static = border.concat(m.obs);
+      this.movers = cfg.dynamic ? m.movers.map((mv, i) => {
+        const len = hyp(mv.b.x - mv.a.x, mv.b.y - mv.a.y);
+        return { t: 'c', r: mv.r, a: mv.a, b: mv.b, len, v: mv.v * this.c.moverSpeed, s: this.rand() * len * 2, x: 0, y: 0 };
+      }) : [];
+      this.updMovers(0);
+      this.read = new Array(5).fill(ROBOT.range);
+      this.trail = [[this.rb.x, this.rb.y]];
+      this.events = [];
+      this.M = { L: 0, T: 0, tp: 0, tpMax: 0, steps: 0, dmin: Infinity, Nc: 0, eg: 0, E: 0, smooth: 0 };
+      this.colliding = false; this.done = false; this.success = false; this.reason = '';
+      this.hist = []; // уақыттық қатар мониторинг үшін
+      this.win = []; // тұрып қалуды анықтау
+      this.viz = {};
+      this.bestDg = Infinity; this.bestT = 0;
+      this.Ldirect = hyp(this.goal.x - this.rb.x, this.goal.y - this.rb.y);
+      this.algoInit();
+      this.sense();
+    }
+    log(k, a = {}, kind = 'info') { this.events.push({ t: this.t, k, a, kind }); }
+
+    obstacles() { return this.movers.length ? this.static.concat(this.movers) : this.static; }
+    updMovers(dt) {
+      for (const m of this.movers) {
+        m.s = (m.s + m.v * dt) % (2 * m.len);
+        const u = m.s <= m.len ? m.s / m.len : 2 - m.s / m.len;
+        m.x = m.a.x + (m.b.x - m.a.x) * u; m.y = m.a.y + (m.b.y - m.a.y) * u;
+      }
+    }
+    clearance(x, y) { let d = Infinity; for (const o of this.obstacles()) d = Math.min(d, distObs(x, y, o)); return d - ROBOT.R; }
+    cast(ox, oy, a) {
+      const dx = Math.cos(a), dy = Math.sin(a); let best = Infinity;
+      for (const o of this.obstacles()) { const t = o.t === 'r' ? rayRect(ox, oy, dx, dy, o) : rayCirc(ox, oy, dx, dy, o); if (t < best) best = t; }
+      return best;
+    }
+    sensorPose(i) {
+      const a = this.rb.th + ROBOT.sonar[i];
+      return { x: this.rb.x + ROBOT.sonarOff * Math.cos(a), y: this.rb.y + ROBOT.sonarOff * Math.sin(a), a };
+    }
+    sense() { // HC-SR04: конус ішіндегі ең жақын шағылу + шу
+      for (let i = 0; i < 5; i++) {
+        const s = this.sensorPose(i); let d = Infinity;
+        for (const k of [-1, -0.5, 0, 0.5, 1]) d = Math.min(d, this.cast(s.x, s.y, s.a + k * ROBOT.cone));
+        if (d > ROBOT.range) d = ROBOT.range;
+        else d = clamp(d + this.rand.gauss() * this.c.noise * (1 + d), ROBOT.rmin, ROBOT.range);
+        this.read[i] = d;
+      }
+    }
+    hitPoint(i) { const s = this.sensorPose(i), d = this.read[i]; return { x: s.x + d * Math.cos(s.a), y: s.y + d * Math.sin(s.a), d }; }
+
+    /* ===== Алгоритмдер ===== */
+    algoInit() {
+      const a = this.cfg.algo;
+      // барлық әдіске ортақ: HIMM сенімділік торы (сенсорлық жергілікті карта), ұяшық 0,1 м
+      this.gs = 0.1; this.gw = Math.round(W / this.gs); this.gh = Math.round(H / this.gs);
+      this.grid = new Uint8Array(this.gw * this.gh); this.seen = new Uint8Array(this.gw * this.gh); this.prevK = null;
+      this.ref = refGrid(this.cfg.map, this.static, this.gs, this.gw, this.gh);
+      if (a === 'bug') {
+        this.bs = { mode: 'GOAL', m0: { x: this.rb.x, y: this.rb.y }, hit: null, dHit: 0, travelled: 0, retries: 0, hits: [], leaves: [], lostT: 0 };
+      }
+      if (a === 'apf') this.esc = { until: -1, sign: 1, n: 0 };
+    }
+
+    ctrlAPF() {
+      const r = this.rb, p = this.p, g = this.goal;
+      const dx = g.x - r.x, dy = g.y - r.y, dg = hyp(dx, dy);
+      const sat = Math.min(dg, 1.5);
+      const Fa = { x: p.katt * sat * dx / (dg || 1), y: p.katt * sat * dy / (dg || 1) };
+      // Тебілу күші: HIMM торындағы кедергі ұяшықтарынан (d0 радиусы ішінде), Хатиб формуласы
+      const Fr = { x: 0, y: 0 }; const reps = [];
+      const gs = this.gs, gw = this.gw, G = this.grid, rad = p.d0 + ROBOT.R;
+      const cx0 = Math.max(0, Math.floor((r.x - rad) / gs)), cx1 = Math.min(gw - 1, Math.floor((r.x + rad) / gs));
+      const cy0 = Math.max(0, Math.floor((r.y - rad) / gs)), cy1 = Math.min(this.gh - 1, Math.floor((r.y + rad) / gs));
+      for (let cy = cy0; cy <= cy1; cy++) for (let cx = cx0; cx <= cx1; cx++) {
+        const c = G[cy * gw + cx]; if (c < 3) continue;
+        const ox = (cx + 0.5) * gs, oy = (cy + 0.5) * gs, dc = hyp(r.x - ox, r.y - oy);
+        const d = Math.max(dc - ROBOT.R, 0.04); if (d >= p.d0) continue;
+        const mag = p.krep * (c / 15) * (1 / d - 1 / p.d0) / (d * d) * gs;
+        const fx = mag * (r.x - ox) / dc, fy = mag * (r.y - oy) / dc;
+        Fr.x += fx; Fr.y += fy; reps.push({ x: ox, y: oy, fx, fy });
+      }
+      let F = { x: Fa.x + Fr.x, y: Fa.y + Fr.y };
+      if (this.Ff) { F = { x: 0.7 * this.Ff.x + 0.3 * F.x, y: 0.7 * this.Ff.y + 0.3 * F.y }; } // тербелісті азайту (төмен жиілікті сүзгі)
+      this.Ff = F;
+      // жергілікті минимум белгісі: соңғы 4 с ішінде орын ауыстыру аз
+      const wn = this.win, old = wn.length > 80 ? wn[wn.length - 80] : null;
+      const trapped = old && hyp(r.x - old[0], r.y - old[1]) < 0.3 && dg > 0.3;
+      if (trapped && !this.lmFlag) { this.lmFlag = true; this.log('apf_lm', {}, 'warn'); }
+      if (!trapped && this.lmFlag && (!old || hyp(r.x - old[0], r.y - old[1]) > 0.6)) this.lmFlag = false;
+      // Жақсартылған APF: тұзақта кедергі шекарасы бойымен тангенстік қозғалыс (APF + wall following)
+      const E = this.esc, frm = hyp(Fr.x, Fr.y);
+      if (p.escape && trapped && !E.on) {
+        E.on = true; E.dTrap = dg; E.t0 = this.t; E.n++;
+        E.sign = (Fr.x * dy - Fr.y * dx) >= 0 ? 1 : -1;
+        this.log('apf_esc', { n: E.n }, 'info');
+      }
+      if (E.on) {
+        const nx = frm > 1e-3 ? Fr.x / frm : -dx / dg, ny = frm > 1e-3 ? Fr.y / frm : -dy / dg;
+        const k = clamp((frm - 0.5) * 1.5, -0.7, 0.7);
+        F = { x: E.sign * -ny + nx * k, y: E.sign * nx + ny * k };
+        const free = (Fa.x * nx + Fa.y * ny) > -0.1 * hyp(Fa.x, Fa.y);
+        if ((dg < E.dTrap - 0.5 && free) || this.t - E.t0 > 40) { E.on = false; this.Ff = null; this.log('apf_esc_end', {}, 'ok'); }
+      }
+      const psi = Math.atan2(F.y, F.x), e = wrap(psi - r.th), Fm = hyp(F.x, F.y);
+      const front = Math.min(this.read[1], this.read[2], this.read[3]);
+      let v = this.c.vmax * Math.max(0, Math.cos(e)) * clamp(Fm / 0.8, 0.2, 1) * clamp((front - 0.1) / 0.5, 0, 1);
+      if (Math.abs(e) > 1.2) v = 0;
+      // кері бағыттағы күш: бұрылу бағытын сақтау (гистерезис), әйтпесе ±180° маңында тербеледі
+      let w;
+      if (Math.abs(e) > 2.3) { if (!this.turnSign) this.turnSign = e >= 0 ? 1 : -1; w = 1.6 * this.turnSign; }
+      else { this.turnSign = 0; w = 3.0 * e; }
+      this.viz = { Fa, Fr, F, reps, trapped: !!trapped, escape: this.esc.on };
+      return { v, w, note: { k: 'n_apf', a: { F: Fm, psi: psi / D2R } } };
+    }
+
+    himm() {
+      const gs = this.gs, gw = this.gw, gh = this.gh, G = this.grid;
+      // HIMM: сенсор осі бойымен −1, шағылу ұяшығы +3
+      for (let i = 0; i < 5; i++) {
+        const s = this.sensorPose(i), d = this.read[i], ca = Math.cos(s.a), sa = Math.sin(s.a);
+        const lim = Math.min(d, 2.5);
+        for (let t = 0.05; t < lim - 0.06; t += gs * 0.9) {
+          const cx = Math.floor((s.x + t * ca) / gs), cy = Math.floor((s.y + t * sa) / gs);
+          if (cx < 0 || cy < 0 || cx >= gw || cy >= gh) break;
+          const k = cy * gw + cx; if (G[k] > 0) G[k]--; this.seen[k] = 1;
+        }
+        if (d < ROBOT.range - 0.05 && d < 2.5) {
+          const cx = Math.floor((s.x + d * ca) / gs), cy = Math.floor((s.y + d * sa) / gs);
+          if (cx >= 0 && cy >= 0 && cx < gw && cy < gh) { const k = cy * gw + cx; G[k] = Math.min(15, G[k] + 3); this.seen[k] = 1; }
+        }
+      }
+    }
+
+    ctrlVFH() {
+      const r = this.rb, p = this.p, gs = this.gs, gw = this.gw, gh = this.gh, G = this.grid;
+      // Полярлық гистограмма: n = 72 сектор, α = 5°
+      const n = 72, al = TAU / n, h = new Float32Array(n);
+      const dgoal = hyp(this.goal.x - r.x, this.goal.y - r.y);
+      const ws = p.win, c0x = Math.floor((r.x - ws) / gs), c1x = Math.floor((r.x + ws) / gs), c0y = Math.floor((r.y - ws) / gs), c1y = Math.floor((r.y + ws) / gs);
+      for (let cy = Math.max(0, c0y); cy <= Math.min(gh - 1, c1y); cy++) for (let cx = Math.max(0, c0x); cx <= Math.min(gw - 1, c1x); cx++) {
+        const c = G[cy * gw + cx]; if (!c) continue;
+        const x = (cx + 0.5) * gs - r.x, y = (cy + 0.5) * gs - r.y, d = hyp(x, y);
+        if (d > ws || d < 0.05 || d > dgoal + 0.25) continue; // мақсаттан арғы ұяшықтар есепке алынбайды
+        const m = (c / 15) * (c / 15) * (1 - d / ws); // m = c*²·(a − b·d), нормаланған
+        const beta = Math.atan2(y, x), gam = Math.asin(Math.min(1, (ROBOT.R + p.safety) / d));
+        const k0 = Math.floor((beta - gam) / al), k1 = Math.floor((beta + gam) / al);
+        for (let k = k0; k <= k1; k++) h[((k % n) + n) % n] += m;
+      }
+      const l = 2, hs = new Float32Array(n);
+      for (let k = 0; k < n; k++) { let s = 0; for (let i = -l; i <= l; i++) s += (l + 1 - Math.abs(i)) * h[(k + i + n) % n]; hs[k] = s / (2 * l + 1); }
+      const sec = a => (((Math.round(a / al)) % n) + n) % n;
+      const kt = sec(Math.atan2(this.goal.y - r.y, this.goal.x - r.x)), kh = sec(r.th);
+      const free = Array.from(hs, x => x < p.tau);
+      const cands = [];
+      if (free.every(Boolean)) cands.push(kt);
+      else if (free.some(Boolean)) {
+        let st = free.findIndex(f => !f); // бос аңғарларды (valley) табу
+        for (let i = 1; i <= n; i++) {
+          const k = (st + i) % n;
+          if (free[k] && !free[(k - 1 + n) % n]) {
+            let len = 0; while (free[(k + len) % n] && len < n) len++;
+            const kl = k, kr = (k + len - 1) % n;
+            if (len >= p.smax) {
+              cands.push((kl + Math.floor(p.smax / 2)) % n, (kr - Math.floor(p.smax / 2) + n) % n);
+              const off = (kt - kl + n) % n; if (off >= p.smax / 2 && off <= len - 1 - p.smax / 2) cands.push(kt);
+            } else cands.push((kl + Math.floor(len / 2)) % n);
+          }
+        }
+      }
+      const dk = (a, b) => { const d = Math.abs(a - b) % n; return Math.min(d, n - d); };
+      let best = null, bc = Infinity;
+      for (const c of cands) {
+        const cost = 5 * dk(c, kt) + 2 * dk(c, kh) + 2 * (this.prevK == null ? 0 : dk(c, this.prevK));
+        if (cost < bc) { bc = cost; best = c; }
+      }
+      this.viz = { h: hs, tau: p.tau, kt, ks: best, n };
+      if (best == null) { this.prevK = null; return { v: 0, w: 1.6, note: { k: 'n_vfh_none', a: {} } }; }
+      this.prevK = best;
+      const e = wrap(best * al - r.th);
+      const hc = Math.min(hs[kh], p.tau * 2);
+      let v = this.c.vmax * (1 - hc / (p.tau * 2.2)) * Math.max(0, Math.cos(e));
+      if (Math.abs(e) > 1.0) v = 0;
+      const front = Math.min(this.read[1], this.read[2], this.read[3]);
+      v *= clamp((front - 0.08) / 0.4, 0, 1);
+      return { v, w: 3.0 * e, note: { k: 'n_vfh', a: { kt, ks: best, nv: cands.length } } };
+    }
+
+    ctrlBug() {
+      const r = this.rb, b = this.bs, p = this.p, g = this.goal, R = this.read;
+      const dg = hyp(g.x - r.x, g.y - r.y), ag = Math.atan2(g.y - r.y, g.x - r.x);
+      const front = Math.min(R[2], R[1] * 1.1, R[3] * 1.1);
+      const ahead = Math.min(R[2], R[1] * 1.45, R[3] * 1.45); // мақсат бағытындағы кедергі
+      if (b.mode === 'GOAL') {
+        // мақсат бағытындағы кедергіні тексеру
+        const e = wrap(ag - r.th);
+        if (ahead < p.dhit && Math.abs(e) < 0.6) {
+          b.mode = 'FOLLOW'; b.hit = { x: r.x, y: r.y }; b.dHit = dg; b.travelled = 0; b.hits.push(b.hit);
+          this.log('bug_hit', { i: b.hits.length, x: r.x, y: r.y }, 'info');
+        } else {
+          let v = this.c.vmax * Math.max(0, Math.cos(e)) * clamp((front - 0.1) / 0.5, 0.15, 1);
+          if (Math.abs(e) > 1.0) v = 0;
+          return { v, w: 3.0 * e, note: { k: 'n_bug_goal', a: {} } };
+        }
+      }
+      // FOLLOW: кедергі оң жақта, қашықтық d_w
+      const m0 = b.m0, mx = g.x - m0.x, my = g.y - m0.y, ml = hyp(mx, my);
+      const dLine = Math.abs((r.x - m0.x) * my - (r.y - m0.y) * mx) / ml;
+      const goalAhead = Math.abs(wrap(ag - r.th));
+      b.travelled += Math.abs(r.v) * this.dt;
+      if (b.travelled > 0.4 && dLine < 0.12 && dg < b.dHit - 0.15) {
+        // m-сызыққа жетті, мақсатқа жақынырақ: мақсат бағыты бос па?
+        const clear = this.cast(r.x, r.y, ag) - ROBOT.R;
+        if (clear > p.dhit + 0.15 || clear > dg) {
+          b.mode = 'GOAL'; b.leaves.push({ x: r.x, y: r.y });
+          this.log('bug_leave', { i: b.leaves.length }, 'ok');
+          return { v: 0, w: 3 * wrap(ag - r.th), note: { k: 'n_bug_leave', a: {} } };
+        }
+      }
+      if (b.travelled > 1.5 && hyp(r.x - b.hit.x, r.y - b.hit.y) < 0.2) {
+        if (!this.movers.length || b.retries >= 2) { this.finish(false, 'r_nopath', {}); return { v: 0, w: 0 }; }
+        b.retries++; b.mode = 'GOAL'; b.m0 = { x: r.x, y: r.y };
+        this.log('bug_retH', {}, 'warn');
+        return { v: 0, w: 0, note: { k: 'n_bug_restart', a: {} } };
+      }
+      const right = Math.min(R[0], R[1] * Math.SQRT1_2);
+      const corner = R[2] < p.dw + 0.15 || R[3] < p.dw * 0.85 || R[1] < p.dw * 0.75;
+      let v, w, st;
+      if (!(right > p.dw * 1.7)) b.lostT = 0;
+      if (corner) { v = 0; w = 1.7; st = 'corner'; }
+      else if (right > p.dw * 1.7) {
+        v = this.c.vmax * 0.45; w = -1.25; st = 'lost';
+        b.lostT += this.dt;
+        if (b.lostT > 3.5) { // толық айналым жасап кедергіні таппады: ол қозғалып кеткен
+          b.mode = 'GOAL'; b.m0 = { x: r.x, y: r.y }; b.lostT = 0;
+          this.log('bug_lost', {}, 'warn');
+          return { v: 0, w: 3 * wrap(ag - r.th), note: { k: 'n_bug_newm', a: {} } };
+        }
+      }
+      else {
+        const e = p.dw - right;
+        w = clamp(4.5 * e, -1.5, 1.5);
+        v = this.c.vmax * clamp((R[2] - p.dw) / 0.6, 0.35, 0.85);
+        st = 'wall';
+      }
+      void goalAhead;
+      this.viz = { mode: b.mode };
+      return { v, w, note: { k: 'n_bug_follow', a: { st, d: right } } };
+    }
+
+    finish(ok, reason, args = {}) {
+      if (this.done) return;
+      this.done = true; this.success = ok; this.reason = reason; this.reasonArgs = args;
+      this.M.eg = hyp(this.goal.x - this.rb.x, this.goal.y - this.rb.y);
+      this.log(reason, args, ok ? 'ok' : 'err');
+    }
+
+    step() {
+      if (this.done) return;
+      const r = this.rb, dt = this.dt;
+      const t0 = (typeof performance !== 'undefined' ? performance : Date).now();
+      let u;
+      this.himm();
+      if (this.cfg.algo === 'apf') u = this.ctrlAPF();
+      else if (this.cfg.algo === 'vfh') u = this.ctrlVFH();
+      else u = this.ctrlBug();
+      const tp = (typeof performance !== 'undefined' ? performance : Date).now() - t0;
+      this.M.tp += tp; this.M.tpMax = Math.max(this.M.tpMax, tp); this.M.steps++;
+      this.note = u.note || null;
+      if (this.done) return;
+      // басқару шектеулері → дөңгелек жылдамдықтары
+      let v = clamp(u.v, 0, this.c.vmax), w = clamp(u.w, -ROBOT.wmax, ROBOT.wmax);
+      v = clamp(v, r.v - ROBOT.amax * dt, r.v + ROBOT.amax * dt);
+      w = clamp(w, r.w - ROBOT.alpha * dt, r.w + ROBOT.alpha * dt);
+      let wr = (v + w * ROBOT.b / 2) / ROBOT.r, wl = (v - w * ROBOT.b / 2) / ROBOT.r;
+      const wmaxWheel = ROBOT.vmax / ROBOT.r * 1.15, sc = Math.max(1, Math.abs(wr) / wmaxWheel, Math.abs(wl) / wmaxWheel);
+      wr /= sc; wl /= sc;
+      v = ROBOT.r / 2 * (wr + wl); w = ROBOT.r / ROBOT.b * (wr - wl); // (4), (5)
+      this.M.smooth += Math.abs(w - r.w);
+      const ox = r.x, oy = r.y, oth = r.th;
+      r.x += v * Math.cos(r.th) * dt; r.y += v * Math.sin(r.th) * dt; r.th = wrap(r.th + w * dt); // (1)–(3)
+      this.updMovers(dt);
+      let cl = this.clearance(r.x, r.y);
+      if (cl < 0) {
+        const clOld = this.clearance(ox, oy);
+        if (clOld >= cl - 1e-9 || clOld < 0) { r.x = ox; r.y = oy; r.th = oth; v = 0; }
+        cl = this.clearance(r.x, r.y);
+        if (!this.colliding) { this.M.Nc++; this.log('collision', { n: this.M.Nc }, 'err'); }
+        this.colliding = true;
+      } else this.colliding = false;
+      r.v = v; r.w = w; r.wl = wl; r.wr = wr;
+      this.M.dmin = Math.min(this.M.dmin, Math.max(0, cl));
+      const step = hyp(r.x - ox, r.y - oy);
+      this.M.L += step;
+      this.M.E += (0.9 + 2 * 0.011 * (wl * wl + wr * wr)) * dt; // 4 мотор + ESP32 + сенсорлар
+      this.t += dt; this.M.T = this.t;
+      const dg = hyp(this.goal.x - r.x, this.goal.y - r.y);
+      if (this.trail.length === 0 || hyp(r.x - this.trail[this.trail.length - 1][0], r.y - this.trail[this.trail.length - 1][1]) > 0.03) this.trail.push([r.x, r.y]);
+      this.win.push([r.x, r.y]); if (this.win.length > 400) this.win.shift();
+      if (this.M.steps % 4 === 0) this.hist.push({ t: this.t, dg, dmin: Math.max(0, cl), v, w, sonar: Math.min(...this.read) });
+      this.sense();
+      if (dg < 0.15) this.finish(true, 'r_ok', { T: this.t, L: this.M.L });
+      else if (this.t >= this.tmax) this.finish(false, 'r_timeout', { T: this.tmax });
+      else if (this.win.length >= 300) {
+        // тұрып қалу: 15 с ішінде бастапқы нүктеден 0,3 м-ден алыс кетпеген; немесе 45 с бойы мақсатқа жақындамаған
+        const o = this.win[this.win.length - 300]; let mx = 0;
+        for (let i = this.win.length - 300; i < this.win.length; i += 10) mx = Math.max(mx, hyp(this.win[i][0] - o[0], this.win[i][1] - o[1]));
+        if (dg < this.bestDg - 0.2) { this.bestDg = dg; this.bestT = this.t; }
+        if (mx < 0.3) this.finish(false, this.cfg.algo === 'apf' ? 'r_stuck_apf' : 'r_stuck', {});
+        else if (this.t - this.bestT > 45) this.finish(false, 'r_loop', {});
+      }
+    }
+    mapIoU() { // (12): сенсор көрген ұяшықтар ішінде, ±1 ұяшық төзімділікпен
+      const gw = this.gw, gh = this.gh, G = this.grid, Rf = this.ref, Sn = this.seen;
+      const near = k => { const cx = k % gw, cy = (k / gw) | 0; for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) { const x = cx + dx, y = cy + dy; if (x >= 0 && y >= 0 && x < gw && y < gh && Rf[y * gw + x]) return true; } return false; };
+      let est = 0, hit = 0, ref = 0, seen = 0;
+      for (let k = 0; k < G.length; k++) {
+        if (!Sn[k]) continue; seen++;
+        if (Rf[k]) ref++;
+        if (G[k] >= 3) { est++; if (near(k)) hit++; }
+      }
+      const uni = est + ref - Math.min(hit, ref);
+      return { iou: uni ? Math.min(hit, ref) / uni * 100 : 0, cover: seen / G.length * 100 };
+    }
+    metrics() {
+      const M = this.M;
+      return {
+        success: this.success, reason: this.reason, L: M.L, T: M.T, tp: M.steps ? M.tp / M.steps : 0, tpMax: M.tpMax,
+        dmin: isFinite(M.dmin) ? M.dmin : 0, Nc: M.Nc, eg: this.done ? M.eg : hyp(this.goal.x - this.rb.x, this.goal.y - this.rb.y),
+        eta: M.L > 0 ? Math.min(100, this.Ldirect / M.L * 100) : 0, E: M.E, smooth: M.smooth, iou: this.mapIoU().iou
+      };
+    }
+  }
+
+  function runHeadless(cfg) { const s = new Sim(cfg); while (!s.done) s.step(); return Object.assign(s.metrics(), { trail: s.trail }); }
+
+  return { Sim, MAPS, ROBOT, DEFAULTS, W, H, runHeadless, wrap, D2R };
+})();
+if (typeof module !== 'undefined') module.exports = NAV;
