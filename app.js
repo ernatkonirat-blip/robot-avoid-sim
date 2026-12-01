@@ -112,7 +112,7 @@ function fit(c, g) {
   if (c.width !== W || c.height !== H) { c.width = W; c.height = H; }
   g.setTransform(d, 0, 0, d, 0, 0); return { w: r.width, h: r.height };
 }
-let S = 1, OX = 0, OY = 0;
+let S = 1, OX = 0, OY = 0, RK = 1;
 const X = x => OX + x * S, Y = y => OY + (NAV.H - y) * S;
 function setFull(w, h) { S = Math.min(w / NAV.W, h / NAV.H); OX = (w - NAV.W * S) / 2; OY = (h - NAV.H * S) / 2; }
 function arrow(g, x, y, dx, dy, c, wd) {
@@ -249,6 +249,7 @@ function draw(now = performance.now()) {
     g.globalAlpha = 1;
   }
   drawMarks(g, sim, now);
+  RK = Math.max(1, 52 / (0.26 * S)); // роботты кемінде ~52 px етіп көрсету (тек сурет)
   const r = sim.rb, algo = sim.cfg.algo, V = sim.viz || {}, showA = $('L_algo').checked;
   if (algo === 'bug' && showA) {
     const b = sim.bs;
@@ -268,7 +269,7 @@ function draw(now = performance.now()) {
   const ph = pingPhase(now);
   if ($('L_sonar').checked) {
     for (let i = 0; i < 5; i++) {
-      const p = sim.sensorPose(i), d = sim.read[i], cone = NAV.ROBOT.cone, c = sonarColor(d);
+      const p0 = sim.sensorPose(i), off = NAV.ROBOT.sonarOff * (RK - 1), p = { x: p0.x + Math.cos(p0.a) * off, y: p0.y + Math.sin(p0.a) * off, a: p0.a }, d = sim.read[i], cone = NAV.ROBOT.cone, c = sonarColor(d);
       const gr = g.createRadialGradient(X(p.x), Y(p.y), 0, X(p.x), Y(p.y), Math.max(1, d * S));
       gr.addColorStop(0, alpha(c, d >= NAV.ROBOT.range ? 0.1 : 0.22)); gr.addColorStop(1, alpha(c, 0.03));
       g.fillStyle = gr; g.beginPath(); g.moveTo(X(p.x), Y(p.y)); g.arc(X(p.x), Y(p.y), d * S, -(p.a + cone), -(p.a - cone)); g.closePath(); g.fill();
@@ -290,7 +291,7 @@ function draw(now = performance.now()) {
       arrow(g, cx, cy, V.F.x * k, -V.F.y * k, col['--ink'], 3.5);
     }
     if (algo === 'vfh' && V.h) {
-      const n = V.n, al = Math.PI * 2 / n, R0 = 0.24 * S, R1 = 0.75 * S;
+      const n = V.n, al = Math.PI * 2 / n, R0 = Math.max(0.24 * S, 0.19 * S * RK), R1 = R0 + 0.5 * S;
       g.lineCap = 'butt';
       for (let k = 0; k < n; k++) {
         const v = Math.min(1, V.h[k] / (V.tau * 2)), a = k * al, free = V.h[k] < V.tau;
@@ -301,9 +302,9 @@ function draw(now = performance.now()) {
       if (V.ks != null) arrow(g, X(r.x), Y(r.y), Math.cos(V.ks * al) * R1 * 1.2, -Math.sin(V.ks * al) * R1 * 1.2, col['--ink'], 3);
     }
   }
-  if (sim.colliding) { g.strokeStyle = col['--bad']; g.lineWidth = 3; g.beginPath(); g.arc(X(r.x), Y(r.y), (NAV.ROBOT.R + 0.05) * S, 0, 7); g.stroke(); }
+  if (sim.colliding) { g.strokeStyle = col['--bad']; g.lineWidth = 3; g.beginPath(); g.arc(X(r.x), Y(r.y), (NAV.ROBOT.R * RK + 0.05) * S, 0, 7); g.stroke(); }
   const danger = Math.min(...sim.read) < 0.3;
-  paintRobot(g, X(r.x), Y(r.y), r.th, S, danger || sim.colliding ? col['--bad'] : ac(), $('L_sonar').checked ? ph.i : -1, 0.5 + 0.5 * Math.sin(now / 200));
+  paintRobot(g, X(r.x), Y(r.y), r.th, S * RK, danger || sim.colliding ? col['--bad'] : ac(), $('L_sonar').checked ? ph.i : -1, 0.5 + 0.5 * Math.sin(now / 200));
 }
 cv.addEventListener('click', e => {
   const b = cv.getBoundingClientRect(), x = (e.clientX - b.left - OX) / S, y = NAV.H - (e.clientY - b.top - OY) / S;
