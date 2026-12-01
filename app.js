@@ -249,7 +249,7 @@ function draw(now = performance.now()) {
     g.globalAlpha = 1;
   }
   drawMarks(g, sim, now);
-  RK = Math.max(1, 52 / (0.26 * S)); // роботты кемінде ~52 px етіп көрсету (тек сурет)
+  RK = Math.min(2, Math.max(1, 32 / (0.26 * S))); // роботты сәл үлкейту: ең көбі 2 есе (тек сурет)
   const r = sim.rb, algo = sim.cfg.algo, V = sim.viz || {}, showA = $('L_algo').checked;
   if (algo === 'bug' && showA) {
     const b = sim.bs;
