@@ -16,7 +16,7 @@ const PAR = {
   bug: [['dw', 0.18, 0.45, 0.01], ['dhit', 0.25, 0.7, 0.01]]
 };
 
-const S = { tr: 'ble', conn: false, robot: false, tel: null, lastTel: 0, algo: 'apf', pick: 'goal', wps: [], trail: [], pts: [], evN: -1, tstN: -1, log: [], view: { cx: 1, cy: 0, half: 3 }, autoFit: true, spd: 50 };
+const S = { tr: 'ble', conn: false, robot: false, tel: null, lastTel: 0, algo: 'apf', pick: 'goal', wps: [], trail: [], pts: [], evN: -1, tstN: -1, log: [], view: { cx: 1, cy: 0, half: 3 }, autoFit: true, spd: 50, md: 'goal', map: null, obs: [] };
 try { const id = localStorage.getItem('v15rid'); if (id) $('lvId').value = id; const b = localStorage.getItem('v15broker'); if (b) $('lvBroker').value = b; } catch (e) {}
 
 /* ===== транспорт ===== */
@@ -35,7 +35,7 @@ function onBleData(e) {
   bleBuf += new TextDecoder().decode(e.target.value);
   let i; while ((i = bleBuf.indexOf('\n')) >= 0) {
     const line = bleBuf.slice(0, i).trim(); bleBuf = bleBuf.slice(i + 1);
-    if (line[0] === '{') { try { onTel(JSON.parse(line)); } catch (er) {} }
+    if (line[0] === '{') { try { route(JSON.parse(line)); } catch (er) {} }
   }
   if (bleBuf.length > 8000) bleBuf = '';
 }
@@ -109,11 +109,11 @@ async function connect() {
     status('lv_st_wait', 'wait');
     try { await loadMqtt(); } catch (e) { status('lv_st_err', 'bad'); return; }
     mq = window.mqtt.connect($('lvBroker').value, { clientId: 'web-' + Math.random().toString(16).slice(2, 10), clean: true, connectTimeout: 8000, reconnectPeriod: 3000 });
-    mq.on('connect', () => { S.conn = true; mq.subscribe([topic('tel'), topic('st')]); status('lv_st_nor', 'wait'); connBtn(); });
+    mq.on('connect', () => { S.conn = true; mq.subscribe([topic('tel'), topic('st'), topic('map')]); status('lv_st_nor', 'wait'); connBtn(); });
     mq.on('message', (tp, msg) => {
       const s = msg.toString();
       if (tp.endsWith('/st')) { if (s === 'off') { S.robot = false; status('lv_st_nor', 'wait'); } return; }
-      try { onTel(JSON.parse(s)); } catch (e) {}
+      try { route(JSON.parse(s)); } catch (e) {}
     });
     mq.on('error', () => status('lv_st_err', 'bad'));
     mq.on('close', () => { if (S.conn) status('lv_st_wait', 'wait'); });
@@ -138,7 +138,7 @@ async function readLoop() {
       buf += dec.decode(value, { stream: true });
       let i; while ((i = buf.indexOf('\n')) >= 0) {
         const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
-        if (line[0] === '@') { try { onTel(JSON.parse(line.slice(1))); } catch (e) {} }
+        if (line[0] === '@') { try { route(JSON.parse(line.slice(1))); } catch (e) {} }
       }
       if (buf.length > 8000) buf = '';
     }
@@ -168,6 +168,48 @@ $('lvTr').addEventListener('click', e => {
 setInterval(() => { if (S.robot && performance.now() - S.lastTel > 3000) { S.robot = false; status(S.tr === 'ble' ? 'lv_st_re' : 'lv_st_nor', 'wait'); addLog('disc'); } }, 1000);
 
 /* ===== телеметрия ===== */
+function route(d) { if (d.map) onMap(d); else onTel(d); }
+// Робот құрған карта: 2 бит/ұяшық (0 — зерттелмеген, 1 — бос, 2 — әлсіз, 3 — кедергі)
+function onMap(d) {
+  const raw = atob(d.map), n = d.n, cells = new Uint8Array(n * n);
+  for (let i = 0; i < n * n; i++) { const by = raw.charCodeAt(i >> 2); cells[i] = (by >> (6 - 2 * (i & 3))) & 3; }
+  S.map = { n, gs: d.gs, o: d.o, cells };
+  findObstacles(); render(); obsPanel();
+}
+// Кедергілерді анықтау: көршілес кедергі ұяшықтарын топтау (8-байланыс)
+function findObstacles() {
+  const M = S.map; if (!M) return; const n = M.n, seen = new Uint8Array(n * n), out = [];
+  for (let k = 0; k < n * n; k++) {
+    if (M.cells[k] !== 3 || seen[k]) continue;
+    const q = [k]; seen[k] = 1; let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9, cnt = 0; const pts = [];
+    while (q.length) {
+      const c = q.pop(), cx = c % n, cy = (c / n) | 0; cnt++; pts.push(c);
+      x0 = Math.min(x0, cx); x1 = Math.max(x1, cx); y0 = Math.min(y0, cy); y1 = Math.max(y1, cy);
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const nx = cx + dx, ny = cy + dy; if (nx < 0 || ny < 0 || nx >= n || ny >= n) continue;
+        const nk = ny * n + nx; if (!seen[nk] && M.cells[nk] === 3) { seen[nk] = 1; q.push(nk); }
+      }
+    }
+    if (cnt >= 2) out.push({ x0: x0 * M.gs - M.o, x1: (x1 + 1) * M.gs - M.o, y0: y0 * M.gs - M.o, y1: (y1 + 1) * M.gs - M.o, cnt, pts });
+  }
+  S.obs = out;
+}
+function obsPanel() {
+  const d = S.tel, M = S.map;
+  let free = 0; if (M) for (const c of M.cells) if (c) free++;
+  $('lvArea').textContent = M ? fmt(free * M.gs * M.gs) + ' м²' : '–';
+  $('lvNobs').textContent = S.obs.length;
+  if (!S.obs.length) { $('lvObs').innerHTML = `<li><span>${t('lv_obs_none')}</span></li>`; return; }
+  const rx = d ? d.x : 0, ry = d ? d.y : 0, th = d ? d.th : 0;
+  const items = S.obs.map((o, i) => {
+    let best = 1e9, bx = 0, by = 0;
+    for (const c of o.pts) { const x = (c % M.n + 0.5) * M.gs - M.o, y = (((c / M.n) | 0) + 0.5) * M.gs - M.o, dd = Math.hypot(x - rx, y - ry); if (dd < best) { best = dd; bx = x; by = y; } }
+    let a = Math.atan2(by - ry, bx - rx) * 180 / Math.PI - th; a = ((a + 540) % 360) - 180;
+    o.dist = best; o.label = i + 1;
+    return { i: i + 1, d: Math.max(0, best - 0.17), a: Math.round(a), w: o.x1 - o.x0, h: o.y1 - o.y0 };
+  }).sort((p, q) => p.d - q.d).slice(0, 10);
+  $('lvObs').innerHTML = items.map(o => `<li><span>${esc(t('lv_obs_item', { i: o.i, d: o.d, a: o.a > 0 ? '+' + o.a : String(o.a), w: o.w, h: o.h }))}</span></li>`).join('');
+}
 function onTel(d) {
   if (!S.robot) { S.robot = true; addLog('conn'); }
   S.lastTel = performance.now(); S.tel = d;
@@ -181,9 +223,9 @@ function onTel(d) {
       const q = S.pts[S.pts.length - 1]; if (!q || Math.hypot(q[0] - x, q[1] - y) > 0.03) { S.pts.push([x, y]); if (S.pts.length > 6000) S.pts.shift(); }
     }
   });
-  if (d.ev && d.ev.n !== S.evN) { if (S.evN >= 0 && d.ev.n > 0) addLog(d.ev.k, d.ev.a); S.evN = d.ev.n; }
+  if (d.ev && d.ev.n !== S.evN) { if (S.evN >= 0 && d.ev.n > 0) addLog(d.ev.k, d.ev.a, d.ev.b); S.evN = d.ev.n; }
   if (d.tst && d.tst[0] !== S.tstN) { S.tstN = d.tst[0]; showTst(); }
-  if (d.mode === 'AUTO' && d.algo !== S.algo) { S.algo = d.algo; buildPar(); }
+  if ((d.mode === 'AUTO' || d.mode === 'MAP') && d.algo !== S.algo) { S.algo = d.algo; buildPar(); }
   syncCfg(d); render(); $('lvEmpty').hidden = true;
 }
 function showTst() {
@@ -191,15 +233,16 @@ function showTst() {
   const [, k, a, b, c] = d.tst;
   $('lvTst').textContent = k === 1 ? t('lv_tst1', { a, b, c }) : t('lv_tst2', { a, b, c });
 }
-function addLog(k, a) {
+function addLog(k, a, b) {
   const tm = new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-  S.log.unshift({ tm, k, a }); if (S.log.length > 40) S.log.pop(); drawLog();
+  S.log.unshift({ tm, k, a, b }); if (S.log.length > 40) S.log.pop(); drawLog();
 }
 function drawLog() {
   const E = D().lv_ev;
   $('lvLog').innerHTML = S.log.map(e => {
-    const cls = ['done', 'wp', 'leave', 'esc_end', 'conn', 'saved'].includes(e.k) ? 'ok' : ['stuck', 'timeout', 'nopath', 'guard', 'disc'].includes(e.k) ? 'err' : ['lm', 'lost', 'retH', 'esc'].includes(e.k) ? 'warn' : '';
-    return `<li><time style="width:auto">${e.tm}</time><span class="${cls}">${esc(fill(E[e.k] || e.k, { a: e.a }))}</span></li>`;
+    const cls = ['done', 'wp', 'leave', 'esc_end', 'conn', 'saved', 'map_done', 'reconn'].includes(e.k) ? 'ok' : ['stuck', 'timeout', 'nopath', 'guard', 'disc'].includes(e.k) ? 'err' : ['lm', 'lost', 'retH', 'esc', 'obs'].includes(e.k) ? 'warn' : '';
+    const a2 = e.k === 'obs' ? { s: D().s_dir[Math.round(e.a)] || '', b: e.b } : { a: e.a, b: e.b };
+    return `<li><time style="width:auto">${e.tm}</time><span class="${cls}">${esc(fill(E[e.k] || e.k, a2))}</span></li>`;
   }).join('');
 }
 function syncCfg(d) {
@@ -222,7 +265,7 @@ function mon() {
   const led = $('lvLed'), c = LEDC[d.led] || LEDC.o;
   led.style.background = c; led.style.boxShadow = d.led !== 'o' ? `0 0 16px ${c}` : 'none';
   $('lvLedT').textContent = D().lv_led[d.led] || d.led;
-  $('lvMode').textContent = (D().lv_mode[d.mode] || d.mode) + ' · ' + d.algo.toUpperCase() + (d.st ? ' · ' + d.st : '');
+  $('lvMode').textContent = (D().lv_mode[d.mode] || d.mode) + ' · ' + d.algo.toUpperCase() + (d.st ? ' · ' + d.st : '') + (d.mode === 'MAP' && d.et >= 0 ? ' · ' + t('lv_map_left', { s: d.et }) : '');
   $('lvPos').textContent = fmt(d.x) + '; ' + fmt(d.y);
   $('lvTh').textContent = fmt(d.th, 1) + '°';
   $('lvV').textContent = fmt(d.v) + ' м/с'; $('lvW').textContent = fmt(d.w) + ' рад/с';
@@ -234,7 +277,7 @@ function mon() {
     $('lst' + i).textContent = d.te[i] ? d.te[i].toLocaleString('ru-RU') + ' мкс' : '–';
     const m = $('lsm' + i); m.style.width = (v < 0 ? 100 : Math.min(v, 4) / 4 * 100) + '%'; m.style.background = sc(v);
   });
-  for (const b of document.querySelectorAll('[data-lalgo]')) b.setAttribute('aria-pressed', b.dataset.lalgo === (d.mode === 'AUTO' ? d.algo : S.algo));
+  for (const b of document.querySelectorAll('[data-lalgo]')) b.setAttribute('aria-pressed', b.dataset.lalgo === (d.mode === 'AUTO' || d.mode === 'MAP' ? d.algo : S.algo));
 }
 
 /* ===== карта ===== */
@@ -246,7 +289,7 @@ let C = {};
 function readCol() { for (const k of ['--floor', '--grid', '--ink', '--mut', '--sig', '--apf', '--vfh', '--bug', '--bad', '--ok', '--obs', '--pan', '--line']) C[k] = rgb(k); }
 const sx = x => VX + x * VS, sy = y => VY - y * VS;
 function fitView() {
-  const all = S.trail.concat(S.wps, S.pts.slice(-1500)); if (S.tel) all.push([S.tel.x, S.tel.y]);
+  const all = S.trail.concat(S.wps, S.pts.slice(-1500), S.obs.flatMap(o => [[o.x0, o.y0], [o.x1, o.y1]])); if (S.tel) all.push([S.tel.x, S.tel.y]);
   let x0 = -0.5, x1 = 2.5, y0 = -1.5, y1 = 1.5;
   for (const [x, y] of all) { x0 = Math.min(x0, x - 0.4); x1 = Math.max(x1, x + 0.4); y0 = Math.min(y0, y - 0.4); y1 = Math.max(y1, y + 0.4); }
   S.view.cx = (x0 + x1) / 2; S.view.cy = (y0 + y1) / 2; S.view.half = Math.max((x1 - x0) / 2 * (H / W || 0.75), (y1 - y0) / 2, 1);
@@ -266,11 +309,32 @@ function render() {
   g.strokeStyle = C['--mut']; g.lineWidth = 1.5; g.beginPath(); g.moveTo(sx(0), sy(0)); g.lineTo(sx(0.5), sy(0)); g.moveTo(sx(0), sy(0)); g.lineTo(sx(0), sy(0.5)); g.stroke();
   g.fillStyle = C['--mut']; g.font = '13px Archivo, system-ui, sans-serif'; g.fillText('x', sx(0.55), sy(0) + 4); g.fillText('y', sx(0) - 4, sy(0.58));
   g.fillText(fill(L() === 'ru' ? 'сетка: {s} м' : 'тор: {s} м', { s: step }), 8, H - 8);
-  // сонар нүктелері — робот құрған карта
-  g.fillStyle = C['--apf'];
-  for (const [x, y] of S.pts) g.fillRect(sx(x) - 1.5, sy(y) - 1.5, 3, 3);
+  const d0 = S.tel, mc = C[ALGC[d0 && (d0.mode === 'AUTO' || d0.mode === 'MAP') ? d0.algo : S.algo]];
+  // робот құрған карта (HIMM торы)
+  if (S.map && $('lvLGrid').checked) {
+    const M = S.map, cs = M.gs * VS + 0.6;
+    for (let k = 0; k < M.n * M.n; k++) {
+      const v = M.cells[k]; if (!v) continue;
+      const x = (k % M.n) * M.gs - M.o, y = ((k / M.n) | 0) * M.gs - M.o;
+      if (v === 1) { g.fillStyle = C['--pan']; g.globalAlpha = 0.9; } else { g.fillStyle = mc; g.globalAlpha = v === 3 ? 0.85 : 0.3; }
+      g.fillRect(sx(x), sy(y + M.gs), cs, cs);
+    }
+    g.globalAlpha = 1;
+  }
+  // анықталған кедергілер
+  if (S.obs.length && $('lvLObs').checked) {
+    g.strokeStyle = C['--ink']; g.lineWidth = 1.5; g.setLineDash([4, 3]); g.font = '700 12px Archivo, system-ui, sans-serif';
+    S.obs.forEach((o, i) => {
+      const x = sx(o.x0) - 3, y = sy(o.y1) - 3, w = (o.x1 - o.x0) * VS + 6, h = (o.y1 - o.y0) * VS + 6;
+      g.strokeRect(x, y, w, h);
+      g.setLineDash([]); g.fillStyle = C['--ink']; g.fillText('K' + (i + 1), x, y - 4); g.setLineDash([4, 3]);
+    });
+    g.setLineDash([]);
+  }
+  // сонар нүктелері
+  if ($('lvLPts').checked) { g.fillStyle = C['--apf']; for (const [x, y] of S.pts) g.fillRect(sx(x) - 1.5, sy(y) - 1.5, 3, 3); }
   // маршрут
-  const d = S.tel, ac = C[ALGC[d && d.mode === 'AUTO' ? d.algo : S.algo]];
+  const d = S.tel, ac = mc;
   if (S.wps.length) {
     g.strokeStyle = C['--sig']; g.lineWidth = 2; g.setLineDash([7, 5]); g.beginPath();
     g.moveTo(sx(d ? d.x : 0), sy(d ? d.y : 0)); for (const [x, y] of S.wps) g.lineTo(sx(x), sy(y)); g.stroke(); g.setLineDash([]);
@@ -294,8 +358,8 @@ function render() {
     g.globalAlpha = 1; if (v >= 0) { g.strokeStyle = c; g.lineWidth = 2.5; g.beginPath(); g.arc(sx(ox), sy(oy), rr, -a - cone, -a + cone); g.stroke(); }
   });
   // алгоритм күйі
-  if (d.mode === 'AUTO' && d.algo === 'apf' && d.f) { const k = 0.4 * VS, L2 = Math.hypot(d.f[0], d.f[1]) || 1; arrow(sx(d.x), sy(d.y), d.f[0] / L2 * k, -d.f[1] / L2 * k, C['--ink']); }
-  if (d.mode === 'AUTO' && d.algo === 'vfh' && d.ks >= 0) { const a = d.ks * Math.PI / 180; arrow(sx(d.x), sy(d.y), Math.cos(a) * 0.5 * VS, -Math.sin(a) * 0.5 * VS, C['--ink']); }
+  if ((d.mode === 'AUTO' || d.mode === 'MAP') && d.algo === 'apf' && d.f) { const k = 0.4 * VS, L2 = Math.hypot(d.f[0], d.f[1]) || 1; arrow(sx(d.x), sy(d.y), d.f[0] / L2 * k, -d.f[1] / L2 * k, C['--ink']); }
+  if ((d.mode === 'AUTO' || d.mode === 'MAP') && d.algo === 'vfh' && d.ks >= 0) { const a = d.ks * Math.PI / 180; arrow(sx(d.x), sy(d.y), Math.cos(a) * 0.5 * VS, -Math.sin(a) * 0.5 * VS, C['--ink']); }
   // робот
   robot(sx(d.x), sy(d.y), th, Math.max(VS, 110), LEDC[d.led] || LEDC.o);
 }
@@ -333,7 +397,7 @@ $('lvZo').onclick = () => { S.autoFit = false; S.view.half = Math.min(20, S.view
 $('lvZf').onclick = () => { S.autoFit = true; render(); };
 $('lvPick').addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; for (const x of $('lvPick').children) x.setAttribute('aria-pressed', x === b); S.pick = b.dataset.pk; });
 $('lvClrWp').onclick = () => { S.wps = []; wpText(); render(); };
-$('lvClrMap').onclick = () => { S.trail = []; S.pts = []; render(); };
+$('lvClrMap').onclick = () => { S.trail = []; S.pts = []; S.map = null; S.obs = []; send({ c: 'act', a: 'r' }); obsPanel(); render(); };
 
 /* ===== командалар ===== */
 document.querySelector('.lvtabs').addEventListener('click', e => {
@@ -341,9 +405,22 @@ document.querySelector('.lvtabs').addEventListener('click', e => {
   S.algo = b.dataset.lalgo; for (const x of document.querySelectorAll('[data-lalgo]')) x.setAttribute('aria-pressed', x === b);
   send({ c: 'algo', a: S.algo }); buildPar(); render();
 });
-$('lvGo').onclick = () => { if (!S.wps.length) { wpText(); return; } send({ c: 'algo', a: S.algo }); send({ c: 'go', a: S.algo, pts: S.wps }); };
+$('lvGo').onclick = () => {
+  if (S.md === 'map') { send({ c: 'explore', a: S.algo, t: +$('lvDur').value }); return; }
+  if (!S.wps.length) { wpText(); return; } send({ c: 'algo', a: S.algo }); send({ c: 'go', a: S.algo, pts: S.wps });
+};
+$('lvMode2').addEventListener('click', e => {
+  const b = e.target.closest('button'); if (!b) return;
+  for (const x of $('lvMode2').children) x.setAttribute('aria-pressed', x === b);
+  S.md = b.dataset.md; $('lvDurW').hidden = S.md !== 'map'; $('lvPick').style.visibility = S.md === 'map' ? 'hidden' : '';
+});
+$('lvDur').oninput = e => { $('lvDurO').textContent = e.target.value + ' с'; };
+for (const id of ['lvLGrid', 'lvLObs', 'lvLPts']) $(id).onchange = () => render();
+$('lvPng').onclick = () => {
+  try { const a = document.createElement('a'); a.download = 'robot_v15_map_' + new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-') + '.png'; a.href = cv.toDataURL('image/png'); document.body.appendChild(a); a.click(); a.remove(); } catch (e) {}
+};
 $('lvStop').onclick = $('lvStop2').onclick = () => { stopHold(); send({ c: 'stop' }); };
-for (const b of document.querySelectorAll('[data-act]')) b.onclick = () => { send({ c: 'act', a: b.dataset.act }); if (b.dataset.act === 'r') { S.trail = []; S.pts = []; render(); } };
+for (const b of document.querySelectorAll('[data-act]')) b.onclick = () => { send({ c: 'act', a: b.dataset.act }); if (b.dataset.act === 'r') { S.trail = []; S.pts = []; S.map = null; S.obs = []; obsPanel(); render(); } };
 $('lvSp').oninput = e => { S.spd = +e.target.value; $('lvSpO').textContent = S.spd + ' %'; send({ c: 'speed', v: S.spd }); };
 let hold = null, holdLR = [0, 0];
 function startHold(l, r) { holdLR = [l, r]; clearInterval(hold); const f = () => send({ c: 'drive', l: holdLR[0] * S.spd, r: holdLR[1] * S.spd }); f(); hold = setInterval(f, 100); }
@@ -388,7 +465,7 @@ function buildPar() {
 }
 
 /* ===== тіл және іске қосу ===== */
-function relang() { buildSens(); buildPar(); connBtn(); status(stKey, stCls, stArg); wpText(); drawLog(); showTst(); mon(); render(); }
+function relang() { obsPanel(); buildSens(); buildPar(); connBtn(); status(stKey, stCls, stArg); wpText(); drawLog(); showTst(); mon(); render(); }
 $('langSeg').addEventListener('click', () => setTimeout(relang, 0));
 const ro = new ResizeObserver(() => render()); ro.observe($('lvWorld'));
 new MutationObserver(() => { readCol(); render(); }).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
@@ -397,5 +474,5 @@ setInterval(() => { if (S.tel) mon(); }, 250);
 function boot() { readCol(); relang(); status('lv_st_off', ''); bleAuto(); }
 if (document.readyState === 'loading') addEventListener('DOMContentLoaded', boot); else boot();
 setTimeout(() => { readCol(); relang(); }, 1600);
-window.v15live = { onTel, S };   // тестілеу үшін
+window.v15live = { onTel, onMap, route, S };   // тестілеу үшін
 }

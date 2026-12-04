@@ -45,6 +45,9 @@
      <p class="hint" id="mapDesc" style="margin-top:6px"></p></div>
     <div><span class="lbl" data-t="view"></span>
      <div class="seg" style="--n:2" id="camSeg"><button data-cam="full" aria-pressed="true" data-t="v_full"></button><button data-cam="follow" aria-pressed="false" data-t="v_follow"></button></div></div>
+    <div><span class="lbl" data-t="smode"></span>
+     <div class="seg" style="--n:2" id="smSeg"><button data-sm="goal" aria-pressed="true" data-t="sm_goal"></button><button data-sm="map" aria-pressed="false" data-t="sm_map"></button></div>
+     <label class="rng" id="smDurW" hidden style="margin-top:8px"><span data-t="sm_dur"></span><output id="smDurO">90 с</output><input type="range" id="smDur" min="30" max="180" step="10" value="90"></label></div>
     <div><span class="lbl" data-t="pick"></span>
      <div class="seg" style="--n:2" id="pickSeg"><button data-pick="goal" aria-pressed="true" data-t="goal"></button><button data-pick="start" aria-pressed="false" data-t="start"></button></div></div>
    </div>
@@ -271,7 +274,16 @@
     <button class="tab" data-lalgo="vfh" style="--c:var(--vfh)" aria-pressed="false"><span class="led"><i></i></span><b>VFH</b><small data-t="lv_led_g"></small></button>
     <button class="tab" data-lalgo="bug" style="--c:var(--bug)" aria-pressed="false"><span class="led"><i></i></span><b>Bug2</b><small data-t="lv_led_y"></small></button>
    </div>
+   <div class="ctl">
+    <div class="seg" style="--n:2;min-width:260px;flex:1" id="lvMode2"><button data-md="goal" aria-pressed="true"><span data-t="lv_md_goal"></span><small data-t="lv_md_goal_s"></small></button><button data-md="map" aria-pressed="false"><span data-t="lv_md_map"></span><small data-t="lv_md_map_s"></small></button></div>
+   </div>
+   <label class="rng" id="lvDurW" hidden><span data-t="lv_dur"></span><output id="lvDurO">120 с</output><input type="range" id="lvDur" min="30" max="300" step="10" value="120"></label>
    <div class="world lvworld" id="lvWorld"><canvas id="lvCv"></canvas><div class="lvempty" id="lvEmpty" data-t="lv_empty"></div></div>
+   <div class="layers">
+    <label class="chk"><input type="checkbox" id="lvLGrid" checked><span data-t="lv_l_grid"></span></label>
+    <label class="chk"><input type="checkbox" id="lvLObs" checked><span data-t="lv_l_obs"></span></label>
+    <label class="chk"><input type="checkbox" id="lvLPts"><span data-t="lv_l_pts"></span></label>
+   </div>
    <div class="ctl">
     <div class="seg" style="--n:2;min-width:220px" id="lvPick"><button data-pk="goal" aria-pressed="true" data-t="lv_pm_goal"></button><button data-pk="route" aria-pressed="false" data-t="lv_pm_route"></button></div>
     <button class="go" id="lvGo"><svg viewBox="0 0 24 24"><path d="M7 4l13 8-13 8z"/></svg><span data-t="lv_go"></span></button>
@@ -279,6 +291,7 @@
    </div>
    <div class="ctl">
     <button id="lvClrWp"><svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg><span data-t="lv_clr_wp"></span></button>
+    <button id="lvPng"><svg viewBox="0 0 24 24"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg><span data-t="lv_png"></span></button>
     <button id="lvClrMap"><svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg><span data-t="lv_clr_map"></span></button>
     <div class="seg sp" style="--n:3;min-width:150px"><button id="lvZo" aria-label="−">−</button><button id="lvZf" data-t="lv_fit"></button><button id="lvZi" aria-label="+">+</button></div>
    </div>
@@ -300,6 +313,11 @@
      <div class="kpi"><small data-t="lv_k_enc"></small><b id="lvEnc">–</b></div>
      <div class="kpi"><small data-t="lv_k_mot"></small><b id="lvMot">–</b></div>
     </div>
+   </div>
+   <div class="panel">
+    <h3 data-t="lv_obs_h"></h3>
+    <div class="grid2"><div class="kpi"><small data-t="lv_area"></small><b id="lvArea">–</b></div><div class="kpi"><small data-t="lv_nobs"></small><b id="lvNobs">–</b></div></div>
+    <ul class="log" id="lvObs" style="margin-top:8px;max-height:150px"></ul>
    </div>
    <div class="panel">
     <h3 data-t="sens_h"></h3>

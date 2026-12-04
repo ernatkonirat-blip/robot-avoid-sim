@@ -199,12 +199,16 @@ void updateOdometry() {
 // ================== HIMM сенімділік торы (8 × 8 м, ұяшық 0,1 м, старт центрде) ==================
 const int GN = 80; const float GS = 0.1, GO = 4.0;
 uint8_t grid[GN * GN];
+uint8_t seenB[GN * GN / 8];                                               // датчик көрген ұяшықтар (бит)
+inline void markSeen(int k) { seenB[k >> 3] |= (1 << (k & 7)); }
+inline bool isSeen(int k) { return seenB[k >> 3] & (1 << (k & 7)); }
+int seenCount = 0;
 int cellIdx(float x, float y) { int cx = (int)floor((x + GO) / GS), cy = (int)floor((y + GO) / GS); return (cx < 0 || cy < 0 || cx >= GN || cy >= GN) ? -1 : cy * GN + cx; }
 void himmUpdate(int i, float d) {
   float a = theta() + SONAR_ANG[i] * DEG_TO_RAD, sx = px + SONAR_OFF * cos(a), sy = py + SONAR_OFF * sin(a);
   float dd = d < 0 ? SONAR_MAX : d, lim = min(dd, 2.5f);
-  for (float t = 0.05; t < lim - 0.06; t += GS * 0.9) { int k = cellIdx(sx + t * cos(a), sy + t * sin(a)); if (k >= 0 && grid[k] > 0) grid[k]--; }
-  if (d > 0 && d < 2.5) { int k = cellIdx(sx + d * cos(a), sy + d * sin(a)); if (k >= 0) grid[k] = min(15, grid[k] + 3); }
+  for (float t = 0.05; t < lim - 0.06; t += GS * 0.9) { int k = cellIdx(sx + t * cos(a), sy + t * sin(a)); if (k >= 0) { if (!isSeen(k)) { markSeen(k); seenCount++; } if (grid[k] > 0) grid[k]--; } }
+  if (d > 0 && d < 2.5) { int k = cellIdx(sx + d * cos(a), sy + d * sin(a)); if (k >= 0) { if (!isSeen(k)) { markSeen(k); seenCount++; } grid[k] = min(15, grid[k] + 3); } }
 }
 
 // ================== 5 × HC-SR04 ==================
@@ -238,11 +242,12 @@ float rd(int i) { return sonarD[i] < 0 ? SONAR_MAX : sonarD[i]; }
 float frontMin() { return min(rd(2), min(rd(1), rd(3)) * 0.8f); }
 
 // ================== Оқиғалар ==================
-uint16_t evN = 0; String evK = ""; float evA = 0;
-void event(const char* k, float a = 0) { evN++; evK = k; evA = a; Serial.printf("[оқиға] %s %.2f\n", k, a); }
+uint16_t evN = 0; String evK = ""; float evA = 0, evB = 0;
+void event(const char* k, float a = 0, float b = 0) { evN++; evK = k; evA = a; evB = b; Serial.printf("[оқиға] %s %.2f %.2f\n", k, a, b); }
 
 // ================== Режимдер ==================
-enum Mode { MANUAL, AUTO, DIST, TURN };
+enum Mode { MANUAL, AUTO, DIST, TURN, EXPLORE };
+uint32_t exploreEnd = 0;
 Mode mode = MANUAL;
 enum Algo { APF, VFH, BUG };
 Algo algo = APF;
@@ -270,6 +275,7 @@ const int STKN = 30; float stkX[STKN], stkY[STKN]; int stkI = 0, stkCnt = 0; uin
 
 float wrapA(float a) { while (a > PI) a -= 2 * PI; while (a < -PI) a += 2 * PI; return a; }
 
+extern bool egOk;
 void resetSegment() {
   Fhas = false; turnSign = 0; lmFlag = false; esc.on = false; prevK = -1;
   bug.follow = false; bug.m0x = px; bug.m0y = py; bug.travelled = 0; bug.lostT = 0; bug.retries = 0;
@@ -280,7 +286,7 @@ void startAuto() {
   iwp = 0; mode = AUTO; autoT0 = millis(); bug.hits = bug.leaves = 0; resetSegment();
   event("start", nwp);
 }
-void stopAuto(const char* why) { stopAll(); mode = MANUAL; event(why, iwp); }
+void stopAuto(const char* why) { if (mode == EXPLORE) { egOk = false; return; } stopAll(); mode = MANUAL; event(why, iwp); }
 
 // ---------- APF ----------
 void ctrlAPF(float gx, float gy, float &v, float &w) {
@@ -433,6 +439,59 @@ void autoStep() {
   driveVW(v, constrain(w, -2.0, 2.0));
 }
 
+// ---------- Карта құру режимі (зерттеу): робот өзі жүріп, кедергіні айналып, картаны толтырады ----------
+float egx = 0, egy = 0; bool egOk = false; uint32_t egT0 = 0, spinUntil = 0; int egCount = 0;
+bool chooseExploreGoal() {                         // зерттелмеген аймаққа қарай бос бағытты таңдау
+  float th = theta(), bestS = -1e9, bx = 0, by = 0;
+  for (int k = 0; k < 16; k++) {
+    float a = k * PI / 8, ca = cos(a), sa = sin(a), rFree = 0; int unseen = 0;
+    for (float r = 0.2; r <= 1.8; r += GS) {
+      int c = cellIdx(px + r * ca, py + r * sa); if (c < 0) break;
+      if (grid[c] >= 3) break;
+      rFree = r; if (!isSeen(c)) unseen++;
+    }
+    if (rFree < 0.6) continue;
+    for (int dx = -2; dx <= 2; dx++) for (int dy = -2; dy <= 2; dy++) { int c = cellIdx(px + rFree * ca + dx * GS, py + rFree * sa + dy * GS); if (c >= 0 && !isSeen(c)) unseen++; }
+    float turn = fabs(wrapA(a - th));
+    float sc = unseen * 1.0 + rFree * 4.0 - turn * 3.0 + (float)(esp_random() % 100) / 100.0;   // кішкене кездейсоқтық — тұйықтан шығу үшін
+    if (sc > bestS) { bestS = sc; float d = min(rFree - 0.3f, 1.4f); bx = px + d * ca; by = py + d * sa; }
+  }
+  if (bestS < -1e8) return false;
+  egx = bx; egy = by; egOk = true; egT0 = millis(); egCount++; resetSegment(); bug.m0x = px; bug.m0y = py;
+  return true;
+}
+void startExplore(int sec) {
+  mode = EXPLORE; exploreEnd = millis() + (uint32_t)constrain(sec, 20, 600) * 1000; egOk = false; egCount = 0; autoT0 = millis();
+  bug.hits = bug.leaves = 0; resetSegment(); event("map_start", sec);
+}
+void exploreStep() {
+  if (millis() - poseMs >= 50) { poseMs = millis(); poseX[poseI % POSEN] = px; poseY[poseI % POSEN] = py; poseI++; if (poseCnt < POSEN) poseCnt++; }
+  if ((int32_t)(millis() - exploreEnd) >= 0) { stopAll(); mode = MANUAL; event("map_done", seenCount * GS * GS, (millis() - autoT0) / 1000.0); return; }
+  if (millis() < spinUntil) { driveVW(0, 1.3); return; }
+  bool stuck = false;
+  if (millis() - stkMs >= 500) {
+    stkMs = millis(); stkX[stkI % STKN] = px; stkY[stkI % STKN] = py; stkI++; if (stkCnt < STKN) stkCnt++;
+    if (stkCnt >= 16) { float mx = 0; int o = (stkI - 16 + STKN) % STKN; for (int k = 0; k < 16; k++) { int q = (o + k) % STKN; mx = max(mx, (float)hypot(stkX[q] - stkX[o], stkY[q] - stkY[o])); } stuck = mx < 0.15; }   // 8 с
+  }
+  if (!egOk || hypot(egx - px, egy - py) < 0.25 || millis() - egT0 > 12000 || stuck) {
+    if (stuck) stkCnt = 0;
+    if (!chooseExploreGoal()) { spinUntil = millis() + 1200; return; }    // бос бағыт жоқ: орнында бұрылып, қайта қарау
+  }
+  float v = 0, w = 0;
+  if (algo == APF) ctrlAPF(egx, egy, v, w); else if (algo == VFH) ctrlVFH(egx, egy, v, w); else ctrlBug(egx, egy, v, w);
+  if (mode != EXPLORE) { mode = EXPLORE; }                           // Bug2 «жол жоқ» десе де, жаңа мақсат таңдаймыз
+  if (rd(2) < 0.12 && v > 0) v = 0;
+  driveVW(v, constrain(w, -2.0, 2.0));
+}
+
+// ---------- Кедергіні анықтау оқиғасы ----------
+uint32_t obsMs = 0; int obsLastS = -1;
+void obstacleWatch() {
+  int bi = -1; float bd = 9;
+  for (int i = 0; i < NS; i++) if (sonarD[i] > 0 && sonarD[i] < bd) { bd = sonarD[i]; bi = i; }
+  if (bi >= 0 && bd < 0.5 && (millis() - obsMs > 3000 || (bi != obsLastS && millis() - obsMs > 1000))) { obsMs = millis(); obsLastS = bi; event("obs", bi, bd); }
+}
+
 // ---------- Сынақтар ----------
 void startDist(float m) { readTicks(dL0, dR0); yaw0 = yawDeg; tgt = m; modeT0 = millis(); mode = DIST; }
 void startTurn(float deg) { yaw0 = yawDeg; tgt = yawDeg + deg; modeT0 = millis(); mode = TURN; }
@@ -448,7 +507,7 @@ void testStep() {
   }
 }
 
-void resetPose() { noInterrupts(); ticksL = ticksR = 0; interrupts(); odoL = odoR = spdL = spdR = 0; px = py = 0; yawDeg = 0; memset(grid, 0, sizeof grid); }
+void resetPose() { noInterrupts(); ticksL = ticksR = 0; interrupts(); odoL = odoR = spdL = spdR = 0; px = py = 0; yawDeg = 0; memset(grid, 0, sizeof grid); memset(seenB, 0, sizeof seenB); seenCount = 0; }
 
 uint32_t linkRestartMs = 0;   // байланыс түрі ауысқанда қайта іске қосу
 
@@ -484,6 +543,10 @@ void handleCmd(const char* j) {
     else if (!strcmp(a, "r")) { resetPose(); event("reset"); } else if (!strcmp(a, "c")) { calibrateGyro(); event("calib"); }
   } else if (!strcmp(c, "algo") && jstr(j, "a", a, sizeof a)) {
     algo = !strcmp(a, "vfh") ? VFH : !strcmp(a, "bug") ? BUG : APF; if (mode == AUTO) resetSegment();
+  } else if (!strcmp(c, "explore")) {
+    float sec = 120; jnum(j, "t", sec);
+    if (jstr(j, "a", a, sizeof a)) algo = !strcmp(a, "vfh") ? VFH : !strcmp(a, "bug") ? BUG : APF;
+    startExplore((int)sec);
   } else if (!strcmp(c, "go")) {
     const char* p = strstr(j, "\"pts\""); nwp = 0;
     if (p) { p = strchr(p, '['); if (p) p++;
@@ -514,7 +577,7 @@ void handleCmd(const char* j) {
 bool mqttOk = false; bool apMode = false;
 int buildTel(char* b, int n, bool full) {
   long l, r; readTicks(l, r);
-  const char* md = mode == AUTO ? "AUTO" : mode == DIST ? "DIST" : mode == TURN ? "TURN" : "MAN";
+  const char* md = mode == AUTO ? "AUTO" : mode == EXPLORE ? "MAP" : mode == DIST ? "DIST" : mode == TURN ? "TURN" : "MAN";
   const char* al = algo == VFH ? "vfh" : algo == BUG ? "bug" : "apf";
   float gx = nwp ? wpx[min(iwp, nwp - 1)] : 0, gy = nwp ? wpy[min(iwp, nwp - 1)] : 0;
   int k = snprintf(b, n,
@@ -522,13 +585,13 @@ int buildTel(char* b, int n, bool full) {
     "\"wp\":%d,\"nwp\":%d,\"gx\":%.2f,\"gy\":%.2f,\"s\":[%.3f,%.3f,%.3f,%.3f,%.3f],\"te\":[%lu,%lu,%lu,%lu,%lu],"
     "\"tl\":%ld,\"tr\":%ld,\"dl\":%.3f,\"dr\":%.3f,\"vl\":%.2f,\"vr\":%.2f,\"gz\":%.1f,\"ax\":%.2f,\"ay\":%.2f,\"az\":%.2f,\"tc\":%.0f,"
     "\"cl\":%d,\"cr\":%d,\"led\":\"%c\",\"f\":[%.2f,%.2f],\"ks\":%d,\"kt\":%d,\"bh\":%d,\"bl\":%d,"
-    "\"ev\":{\"n\":%u,\"k\":\"%s\",\"a\":%.2f},\"tst\":[%u,%.0f,%.3f,%.3f,%.1f],\"spd\":%d,\"imu\":%d,\"link\":\"%s\"",
+    "\"ev\":{\"n\":%u,\"k\":\"%s\",\"a\":%.2f,\"b\":%.2f},\"area\":%.2f,\"et\":%d,\"tst\":[%u,%.0f,%.3f,%.3f,%.1f],\"spd\":%d,\"imu\":%d,\"link\":\"%s\"",
     robotId.c_str(), (unsigned long)millis(), md, al, algo == BUG && mode == AUTO ? bugSt : "", px, py, yawDeg, vLin, wAng,
     iwp, nwp, gx, gy, sonarD[0], sonarD[1], sonarD[2], sonarD[3], sonarD[4],
     (unsigned long)sonarT[0], (unsigned long)sonarT[1], (unsigned long)sonarT[2], (unsigned long)sonarT[3], (unsigned long)sonarT[4],
     l, r, l * mPerTick(), r * mPerTick(), vL, vR, gz, ax, ay, az, tempC,
     cmdL, cmdR, ledCode, Fx, Fy, algo == VFH && mode == AUTO ? ksOut : -1, algo == VFH && mode == AUTO ? ktOut : -1, bug.hits, bug.leaves,
-    evN, evK.c_str(), evA, tstN, tst[0], tst[1], tst[2], tst[3], speedPct, imuOk, cfg.link ? "wifi" : "ble");
+    evN, evK.c_str(), evA, evB, seenCount * GS * GS, mode == EXPLORE ? (int)((exploreEnd - millis()) / 1000) : -1, tstN, tst[0], tst[1], tst[2], tst[3], speedPct, imuOk, cfg.link ? "wifi" : "ble");
   if (full && k < n)
     k += snprintf(b + k, n - k,
       ",\"cfg\":{\"swapLR\":%d,\"invL\":%d,\"invR\":%d,\"gyroRev\":%d,\"guard\":%d,\"wheelR\":%.4f,\"slots\":%d,\"pwmMin\":%d,\"vReal\":%.2f,\"link\":%d},"
@@ -541,6 +604,24 @@ int buildTel(char* b, int n, bool full) {
   if (k < n - 1) { b[k++] = '}'; b[k] = 0; }
   return k;
 }
+
+// Карта: 80 × 80, әр ұяшыққа 2 бит (0 — зерттелмеген, 1 — бос, 2 — әлсіз, 3 — кедергі), base64
+int buildMap(char* b, int n) {
+  static const char* B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  int k = snprintf(b, n, "{\"map\":\"");
+  uint8_t tri[3]; int ti = 0;
+  for (int i = 0; i < GN * GN; i += 4) {
+    uint8_t by = 0;
+    for (int j = 0; j < 4; j++) { int c = i + j; uint8_t v = !isSeen(c) ? 0 : grid[c] >= 3 ? 3 : grid[c] > 0 ? 2 : 1; by |= v << (6 - 2 * j); }
+    tri[ti++] = by;
+    if (ti == 3) { if (k + 5 >= n) return 0; b[k++] = B64[tri[0] >> 2]; b[k++] = B64[((tri[0] & 3) << 4) | (tri[1] >> 4)]; b[k++] = B64[((tri[1] & 15) << 2) | (tri[2] >> 6)]; b[k++] = B64[tri[2] & 63]; ti = 0; }
+  }
+  if (ti) { tri[ti] = 0; if (ti == 1) tri[1] = 0, tri[2] = 0; else tri[2] = 0;
+    b[k++] = B64[tri[0] >> 2]; b[k++] = B64[((tri[0] & 3) << 4) | (tri[1] >> 4)]; b[k++] = ti == 2 ? B64[(tri[1] & 15) << 2] : '='; b[k++] = '='; }
+  k += snprintf(b + k, n - k, "\",\"n\":%d,\"gs\":%.2f,\"o\":%.1f}", GN, GS, GO);
+  return k;
+}
+char mapBuf[2400];
 
 // ================== Bluetooth LE (Nordic UART Service) ==================
 #define NUS_SVC "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
@@ -728,7 +809,7 @@ void setupWifi() {
 uint32_t doneMs = 0;
 void ledStep() {
   char c = 'o';
-  if (mode == AUTO) c = frontMin() < 0.25 ? 'r' : (algo == APF ? 'b' : algo == VFH ? 'g' : 'y');
+  if (mode == AUTO || mode == EXPLORE) c = frontMin() < 0.25 ? 'r' : (algo == APF ? 'b' : algo == VFH ? 'g' : 'y');
   else if (mode == DIST || mode == TURN) c = 'w';
   else if (millis() - guardMs < 600) c = 'r';
   else if (evK == "done" && millis() - doneMs < 3000) c = ((millis() / 250) % 2) ? (algo == APF ? 'b' : algo == VFH ? 'g' : 'y') : 'o';
@@ -755,7 +836,7 @@ void setup() {
   if (imuOk) { Serial.println("MPU-6050: калибрлеу 2 с, қозғалтпа"); calibrateGyro(); } else Serial.println("ҚАТЕ: MPU-6050 табылмады");
   if (cfg.link) {                                                          // Wi-Fi режимі
     setupWifi(); setupWeb();
-    mqtt.setServer(MQTT_HOST, MQTT_PORT); mqtt.setCallback(onMqtt); mqtt.setBufferSize(1600);
+    mqtt.setServer(MQTT_HOST, MQTT_PORT); mqtt.setCallback(onMqtt); mqtt.setBufferSize(3000);
   } else { WiFi.mode(WIFI_OFF); bleInit(); }                               // Bluetooth режимі (әдепкі)
   ledSet('o'); lastSpd = millis();
 }
@@ -769,7 +850,9 @@ void loop() {
   sonarStep();
   if (millis() - ctrlMs >= 50) {                                    // басқару циклі 20 Гц
     ctrlMs = millis();
+    obstacleWatch();
     if (mode == AUTO) autoStep();
+    else if (mode == EXPLORE) exploreStep();
     else if (mode == DIST || mode == TURN) testStep();
     else {
       if ((cmdL || cmdR) && millis() - lastCmdMs > LINK_TIMEOUT) stopAll();
@@ -789,6 +872,21 @@ void loop() {
       if (mqttOk) mqtt.publish(tTel.c_str(), (const uint8_t*)telBuf, n, false);
       if (ser) { Serial.print('@'); Serial.println(telBuf); }
       if (bleConn) { telBuf[n] = '\n'; bleSend(telBuf, n + 1); telBuf[n] = 0; }
+    }
+  }
+  static uint32_t mapMs = 0;
+  uint32_t mapPeriod = (mode == EXPLORE || mode == AUTO) ? 1000 : 2500;
+  if (!cfg.link && bleConn && bleChunk() < 100) mapPeriod = 5000;
+  if (millis() - mapMs >= mapPeriod) {                                     // карта 1 с сайын
+    mapMs = millis();
+    bool ser = millis() - serialLinkMs < 10000;
+    if (mqttOk || ser || bleConn) {
+      int n = buildMap(mapBuf, sizeof mapBuf - 2);
+      if (n > 0) {
+        if (mqttOk) mqtt.publish(("atu-v15/" + robotId + "/map").c_str(), (const uint8_t*)mapBuf, n, false);
+        if (ser) { Serial.print('@'); Serial.println(mapBuf); }
+        if (bleConn) { mapBuf[n] = '\n'; bleSend(mapBuf, n + 1); mapBuf[n] = 0; }
+      }
     }
   }
   delay(1);

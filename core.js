@@ -124,7 +124,8 @@ const NAV = (() => {
       this.cfg = cfg;
       const m = MAPS[cfg.map];
       this.map = m;
-      this.dt = 0.05; this.t = 0; this.tmax = cfg.tmax || 150;
+      this.dt = 0.05; this.t = 0; this.tmax = cfg.explore ? cfg.explore : (cfg.tmax || 150);
+      this.ex = cfg.explore ? { g: null, t0: -1e9, spin: -1, n: 0, last: [] } : null;
       this.rand = rng(cfg.seed || 1);
       this.p = Object.assign({}, DEFAULTS[cfg.algo], (cfg.params || {})[cfg.algo]);
       this.c = Object.assign({}, DEFAULTS.common, (cfg.params || {}).common);
@@ -350,6 +351,7 @@ const NAV = (() => {
         }
       }
       if (b.travelled > 1.5 && hyp(r.x - b.hit.x, r.y - b.hit.y) < 0.2) {
+        if (this.ex) { this.ex.t0 = -1e9; return { v: 0, w: 0 }; }
         if (!this.movers.length || b.retries >= 2) { this.finish(false, 'r_nopath', {}); return { v: 0, w: 0 }; }
         b.retries++; b.mode = 'GOAL'; b.m0 = { x: r.x, y: r.y };
         this.log('bug_retH', {}, 'warn');
@@ -393,7 +395,9 @@ const NAV = (() => {
       const t0 = (typeof performance !== 'undefined' ? performance : Date).now();
       let u;
       this.himm();
-      if (this.cfg.algo === 'apf') u = this.ctrlAPF();
+      if (this.ex) u = this.exploreStep();
+      if (u) { /* бос бағыт жоқ: орнында бұрылу */ }
+      else if (this.cfg.algo === 'apf') u = this.ctrlAPF();
       else if (this.cfg.algo === 'vfh') u = this.ctrlVFH();
       else u = this.ctrlBug();
       const tp = (typeof performance !== 'undefined' ? performance : Date).now() - t0;
@@ -431,9 +435,12 @@ const NAV = (() => {
       this.win.push([r.x, r.y]); if (this.win.length > 400) this.win.shift();
       if (this.M.steps % 4 === 0) this.hist.push({ t: this.t, dg, dmin: Math.max(0, cl), v, w, sonar: Math.min(...this.read) });
       this.sense();
-      if (dg < 0.15) this.finish(true, 'r_ok', { T: this.t, L: this.M.L });
-      else if (this.t >= this.tmax) this.finish(false, 'r_timeout', { T: this.tmax });
-      else if (this.win.length >= 300) {
+      if (this.ex) {
+        if (this.t >= this.tmax) { const m = this.mapIoU(); this.finish(true, 'r_map', { A: m.cover / 100 * W * H, I: m.iou }); }
+      }
+      else if (dg < 0.15) this.finish(true, 'r_ok', { T: this.t, L: this.M.L });
+      else if (!this.ex && this.t >= this.tmax) this.finish(false, 'r_timeout', { T: this.tmax });
+      else if (this.win.length >= 300 && !this.ex) {
         // тұрып қалу: 15 с ішінде бастапқы нүктеден 0,3 м-ден алыс кетпеген; немесе 45 с бойы мақсатқа жақындамаған
         const o = this.win[this.win.length - 300]; let mx = 0;
         for (let i = this.win.length - 300; i < this.win.length; i += 10) mx = Math.max(mx, hyp(this.win[i][0] - o[0], this.win[i][1] - o[1]));
@@ -441,6 +448,37 @@ const NAV = (() => {
         if (mx < 0.3) this.finish(false, this.cfg.algo === 'apf' ? 'r_stuck_apf' : 'r_stuck', {});
         else if (this.t - this.bestT > 45) this.finish(false, 'r_loop', {});
       }
+    }
+    // Карта құру режимі: зерттелмеген аймаққа қарай бос бағытты таңдап, таңдалған әдіспен сонда жүру
+    exploreChoose() {
+      const r = this.rb, gs = this.gs, gw = this.gw, gh = this.gh, G = this.grid, Sn = this.seen;
+      const cell = (x, y) => { const cx = Math.floor(x / gs), cy = Math.floor(y / gs); return cx < 0 || cy < 0 || cx >= gw || cy >= gh ? -1 : cy * gw + cx; };
+      let best = -1e9, bx = 0, by = 0;
+      for (let k = 0; k < 16; k++) {
+        const a = k * Math.PI / 8, ca = Math.cos(a), sa = Math.sin(a); let rFree = 0, unseen = 0;
+        for (let d = 0.2; d <= 1.8; d += gs) { const c = cell(r.x + d * ca, r.y + d * sa); if (c < 0 || G[c] >= 3) break; rFree = d; if (!Sn[c]) unseen++; }
+        if (rFree < 0.6) continue;
+        for (let dx = -2; dx <= 2; dx++) for (let dy = -2; dy <= 2; dy++) { const c = cell(r.x + rFree * ca + dx * gs, r.y + rFree * sa + dy * gs); if (c >= 0 && !Sn[c]) unseen++; }
+        const sc = unseen + 4 * rFree - 3 * Math.abs(wrap(a - r.th)) + this.rand();
+        if (sc > best) { best = sc; const d = Math.min(rFree - 0.3, 1.4); bx = r.x + d * ca; by = r.y + d * sa; }
+      }
+      if (best < -1e8) return false;
+      const e = this.ex; e.g = { x: bx, y: by }; e.t0 = this.t; e.n++;
+      this.goal = { x: bx, y: by }; this.Ff = null; this.prevK = null; this.lmFlag = false; if (this.esc) this.esc.on = false;
+      if (this.bs) Object.assign(this.bs, { mode: 'GOAL', m0: { x: r.x, y: r.y }, hit: null, dHit: 0, travelled: 0, retries: 0, lostT: 0 });
+      e.last = [];
+      return true;
+    }
+    exploreStep() {
+      const e = this.ex, r = this.rb;
+      if (this.t < e.spin) return { v: 0, w: 1.3, note: null };
+      e.last.push([r.x, r.y]); if (e.last.length > 160) e.last.shift();
+      let stuck = false;
+      if (e.last.length >= 160) { const o = e.last[0]; let mx = 0; for (const p of e.last) mx = Math.max(mx, hyp(p[0] - o[0], p[1] - o[1])); stuck = mx < 0.15; }
+      if (!e.g || hyp(e.g.x - r.x, e.g.y - r.y) < 0.25 || this.t - e.t0 > 12 || stuck) {
+        if (!this.exploreChoose()) { e.spin = this.t + 1.2; return { v: 0, w: 1.3, note: null }; }
+      }
+      return null;
     }
     mapIoU() { // (12): сенсор көрген ұяшықтар ішінде, ±1 ұяшық төзімділікпен
       const gw = this.gw, gh = this.gh, G = this.grid, Rf = this.ref, Sn = this.seen;

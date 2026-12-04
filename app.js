@@ -15,7 +15,7 @@ function fill(str, a = {}) { return str.replace(/\{(\w+)\}/g, (_, k) => { const 
 const t = (k, a) => fill(I18N[lang][k] ?? k, a);
 const tev = (k, a = {}) => { const E = I18N[lang].ev; const a2 = Object.assign({}, a); if (a2.st) a2.st = E[a2.st] || a2.st; return fill(E[k] || k, a2); };
 
-const st = { algo: 'apf', map: 'S1', dyn: false, pick: 'goal', cam: 'full', speed: 1, running: false, p: JSON.parse(JSON.stringify(NAV.DEFAULTS)), seed: 1, pts: {}, sim: null, camX: 5, camY: 3.5, mv: [] };
+const st = { sm: 'goal', dur: 90, algo: 'apf', map: 'S1', dyn: false, pick: 'goal', cam: 'full', speed: 1, running: false, p: JSON.parse(JSON.stringify(NAV.DEFAULTS)), seed: 1, pts: {}, sim: null, camX: 5, camY: 3.5, mv: [] };
 let col = {};
 function readColors() {
   for (const k of ['--bg', '--ink', '--mut', '--line', '--floor', '--grid', '--sig', '--apf', '--vfh', '--bug', '--bad', '--ok', '--obs', '--tree', '--mov', '--pan']) {
@@ -74,6 +74,8 @@ function segBind(id, attr, fn) {
 segBind('modeSeg', 'dyn', v => { st.dyn = v === '1'; reset(); });
 segBind('mapSeg', 'map', v => { st.map = v; $('mapDesc').textContent = t(v + 'd'); reset(); });
 segBind('pickSeg', 'pick', v => { st.pick = v; });
+segBind('smSeg', 'sm', v => { st.sm = v; $('smDurW').hidden = v !== 'map'; $('pickSeg').parentElement.style.display = v === 'map' ? 'none' : ''; reset(); });
+$('smDur').addEventListener('input', e => { st.dur = +e.target.value; $('smDurO').textContent = st.dur + ' с'; reset(); });
 segBind('camSeg', 'cam', v => { st.cam = v; if (st.sim) { st.camX = st.sim.rb.x; st.camY = st.sim.rb.y; } draw(); });
 segBind('spdSeg', 's', v => { st.speed = +v; });
 document.querySelector('.tabs').addEventListener('click', e => {
@@ -85,7 +87,7 @@ document.querySelector('.tabs').addEventListener('click', e => {
 /* ===== симуляция ===== */
 function cfg(over = {}) {
   const pt = st.pts[st.map] || {};
-  return Object.assign({ map: st.map, dynamic: st.dyn, algo: st.algo, seed: st.seed, params: st.p, goal: pt.goal, start: pt.start }, over);
+  return Object.assign({ map: st.map, dynamic: st.dyn, algo: st.algo, seed: st.seed, params: st.p, goal: pt.goal, start: pt.start, explore: st.sm === 'map' ? st.dur : 0 }, over);
 }
 function reset() {
   st.sim = new NAV.Sim(cfg()); st.running = false; logN = -1; st.mv = st.sim.movers.map(() => []);

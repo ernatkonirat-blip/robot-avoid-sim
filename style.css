@@ -183,3 +183,4 @@ details.panel summary{cursor:pointer;min-height:32px;display:flex;align-items:ce
 .lsrow .meter{grid-column:1/-1;height:8px;border-radius:4px;background:var(--line);overflow:hidden}
 .lsrow .meter i{display:block;height:100%;border-radius:4px}
 #lvLog li{grid-template-columns:70px minmax(0,1fr)}
+#lvObs li{display:block}
