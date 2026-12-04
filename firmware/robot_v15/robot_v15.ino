@@ -5,10 +5,13 @@
 
   Басқару жолдары (бәрі бір JSON командаларын қолданады):
     1) GitHub сайты:  https://ernatkonirat-blip.github.io/robot-avoid-sim/#live
-         - Wi-Fi арқылы (MQTT, интернет керек): робот үй Wi-Fi-ына немесе телефон хотспотына қосылады
-         - USB кабель арқылы (Web Serial, Chrome/Edge): интернетсіз де жұмыс істейді
-    2) Роботтың өз беті:  ROBOT-V15 желісі → http://192.168.4.1  (немесе үй желісіндегі IP)
+         - Bluetooth (BLE, әдепкі режим): Chrome/Edge — компьютерде немесе Android-та, интернетсіз.
+           Байланыс үзілсе, робот қайта көрінеді, сайт өзі қайта қосылады.
+         - Wi-Fi арқылы (MQTT, интернет керек): баптаудан «Wi-Fi» режимін таңда
+         - USB кабель арқылы (Web Serial, Chrome/Edge)
+    2) Wi-Fi режимінде роботтың өз беті:  ROBOT-V15 желісі → http://192.168.4.1
 
+  Arduino IDE: Tools → Partition Scheme → «Huge APP (3MB No OTA)» (Bluetooth + Wi-Fi бірге үлкен).
   Қажетті кітапхана (Library Manager): PubSubClient (Nick O'Leary). Қалғандары ESP32 платасымен келеді.
 
   Пиндер:
@@ -23,6 +26,10 @@
 #include <Wire.h>
 #include <Preferences.h>
 #include <PubSubClient.h>
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLEUtils.h>
+#include <BLE2902.h>
 
 // ================== Баптаулар ==================
 const char* AP_SSID   = "ROBOT-V15";
@@ -52,6 +59,7 @@ struct Cfg {
   float wheelR = 0.0325; int slots = 20;
   int pwmMin = 38;               // моторлар қозғала бастайтын ең аз PWM, %
   float vReal = 0.45;            // 100 % PWM кезіндегі нақты жылдамдық, м/с
+  uint8_t link = 0;              // 0 — Bluetooth (әдепкі), 1 — Wi-Fi
 };
 struct Par {
   float vmax = 0.20;             // автоматты режимдегі ең үлкен жылдамдық, м/с
@@ -442,6 +450,8 @@ void testStep() {
 
 void resetPose() { noInterrupts(); ticksL = ticksR = 0; interrupts(); odoL = odoR = spdL = spdR = 0; px = py = 0; yawDeg = 0; memset(grid, 0, sizeof grid); }
 
+uint32_t linkRestartMs = 0;   // байланыс түрі ауысқанда қайта іске қосу
+
 // ================== Командалар (JSON) ==================
 // {"c":"drive","l":50,"r":50} {"c":"stop"} {"c":"speed","v":60} {"c":"act","a":"f|g|h|r|c"}
 // {"c":"algo","a":"apf|vfh|bug"} {"c":"go","pts":[[1.5,0],[2,1]]} {"c":"set","k":"swapLR","v":1}
@@ -486,6 +496,7 @@ void handleCmd(const char* j) {
     else if (!strcmp(a, "gyroRev")) cfg.gyroRev = b; else if (!strcmp(a, "guard")) cfg.guard = b;
     else if (!strcmp(a, "wheelR")) cfg.wheelR = v; else if (!strcmp(a, "slots")) cfg.slots = max(1, (int)v);
     else if (!strcmp(a, "pwmMin")) cfg.pwmMin = constrain((int)v, 0, 90); else if (!strcmp(a, "vReal")) cfg.vReal = max(0.05f, v);
+    else if (!strcmp(a, "link")) { cfg.link = b; stopAll(); saveAll(); event("relink"); linkRestartMs = millis() + 800; return; }
     stopAll(); saveAll(); event("saved");
   } else if (!strcmp(c, "par") && jstr(j, "k", a, sizeof a) && jnum(j, "v", v)) {
     if (!strcmp(a, "vmax")) par.vmax = v; else if (!strcmp(a, "katt")) par.katt = v; else if (!strcmp(a, "krep")) par.krep = v;
@@ -501,7 +512,7 @@ void handleCmd(const char* j) {
 
 // ================== Телеметрия ==================
 bool mqttOk = false; bool apMode = false;
-int buildTel(char* b, int n) {
+int buildTel(char* b, int n, bool full) {
   long l, r; readTicks(l, r);
   const char* md = mode == AUTO ? "AUTO" : mode == DIST ? "DIST" : mode == TURN ? "TURN" : "MAN";
   const char* al = algo == VFH ? "vfh" : algo == BUG ? "bug" : "apf";
@@ -511,20 +522,76 @@ int buildTel(char* b, int n) {
     "\"wp\":%d,\"nwp\":%d,\"gx\":%.2f,\"gy\":%.2f,\"s\":[%.3f,%.3f,%.3f,%.3f,%.3f],\"te\":[%lu,%lu,%lu,%lu,%lu],"
     "\"tl\":%ld,\"tr\":%ld,\"dl\":%.3f,\"dr\":%.3f,\"vl\":%.2f,\"vr\":%.2f,\"gz\":%.1f,\"ax\":%.2f,\"ay\":%.2f,\"az\":%.2f,\"tc\":%.0f,"
     "\"cl\":%d,\"cr\":%d,\"led\":\"%c\",\"f\":[%.2f,%.2f],\"ks\":%d,\"kt\":%d,\"bh\":%d,\"bl\":%d,"
-    "\"ev\":{\"n\":%u,\"k\":\"%s\",\"a\":%.2f},\"tst\":[%u,%.0f,%.3f,%.3f,%.1f],\"spd\":%d,"
-    "\"cfg\":{\"swapLR\":%d,\"invL\":%d,\"invR\":%d,\"gyroRev\":%d,\"guard\":%d,\"wheelR\":%.4f,\"slots\":%d,\"pwmMin\":%d,\"vReal\":%.2f},"
-    "\"par\":{\"vmax\":%.2f,\"katt\":%.2f,\"krep\":%.2f,\"d0\":%.2f,\"escape\":%d,\"tau\":%.1f,\"win\":%.1f,\"smax\":%d,\"safety\":%.2f,\"dw\":%.2f,\"dhit\":%.2f},"
-    "\"imu\":%d,\"net\":\"%s\",\"ip\":\"%s\",\"mq\":%d,\"rs\":%d}",
+    "\"ev\":{\"n\":%u,\"k\":\"%s\",\"a\":%.2f},\"tst\":[%u,%.0f,%.3f,%.3f,%.1f],\"spd\":%d,\"imu\":%d,\"link\":\"%s\"",
     robotId.c_str(), (unsigned long)millis(), md, al, algo == BUG && mode == AUTO ? bugSt : "", px, py, yawDeg, vLin, wAng,
     iwp, nwp, gx, gy, sonarD[0], sonarD[1], sonarD[2], sonarD[3], sonarD[4],
     (unsigned long)sonarT[0], (unsigned long)sonarT[1], (unsigned long)sonarT[2], (unsigned long)sonarT[3], (unsigned long)sonarT[4],
     l, r, l * mPerTick(), r * mPerTick(), vL, vR, gz, ax, ay, az, tempC,
     cmdL, cmdR, ledCode, Fx, Fy, algo == VFH && mode == AUTO ? ksOut : -1, algo == VFH && mode == AUTO ? ktOut : -1, bug.hits, bug.leaves,
-    evN, evK.c_str(), evA, tstN, tst[0], tst[1], tst[2], tst[3], speedPct,
-    cfg.swapLR, cfg.invL, cfg.invR, cfg.gyroRev, cfg.guard, cfg.wheelR, cfg.slots, cfg.pwmMin, cfg.vReal,
-    par.vmax, par.katt, par.krep, par.d0, par.escape, par.tau, par.win, par.smax, par.safety, par.dw, par.dhit,
-    imuOk, apMode ? "ap" : "sta", (apMode ? WiFi.softAPIP() : WiFi.localIP()).toString().c_str(), mqttOk, apMode ? 0 : (int)WiFi.RSSI());
+    evN, evK.c_str(), evA, tstN, tst[0], tst[1], tst[2], tst[3], speedPct, imuOk, cfg.link ? "wifi" : "ble");
+  if (full && k < n)
+    k += snprintf(b + k, n - k,
+      ",\"cfg\":{\"swapLR\":%d,\"invL\":%d,\"invR\":%d,\"gyroRev\":%d,\"guard\":%d,\"wheelR\":%.4f,\"slots\":%d,\"pwmMin\":%d,\"vReal\":%.2f,\"link\":%d},"
+      "\"par\":{\"vmax\":%.2f,\"katt\":%.2f,\"krep\":%.2f,\"d0\":%.2f,\"escape\":%d,\"tau\":%.1f,\"win\":%.1f,\"smax\":%d,\"safety\":%.2f,\"dw\":%.2f,\"dhit\":%.2f}",
+      cfg.swapLR, cfg.invL, cfg.invR, cfg.gyroRev, cfg.guard, cfg.wheelR, cfg.slots, cfg.pwmMin, cfg.vReal, cfg.link,
+      par.vmax, par.katt, par.krep, par.d0, par.escape, par.tau, par.win, par.smax, par.safety, par.dw, par.dhit);
+  if (cfg.link && k < n)
+    k += snprintf(b + k, n - k, ",\"net\":\"%s\",\"ip\":\"%s\",\"mq\":%d,\"rs\":%d",
+      apMode ? "ap" : "sta", (apMode ? WiFi.softAPIP() : WiFi.localIP()).toString().c_str(), mqttOk, apMode ? 0 : (int)WiFi.RSSI());
+  if (k < n - 1) { b[k++] = '}'; b[k] = 0; }
   return k;
+}
+
+// ================== Bluetooth LE (Nordic UART Service) ==================
+#define NUS_SVC "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
+#define NUS_RX  "6e400002-b5a3-f393-e0a9-e50e24dcca9e"   // сайт → робот (write)
+#define NUS_TX  "6e400003-b5a3-f393-e0a9-e50e24dcca9e"   // робот → сайт (notify)
+BLEServer* bleSrv = nullptr; BLECharacteristic* bleTx = nullptr;
+volatile bool bleConn = false, bleReAdv = false; volatile uint16_t bleConnId = 0;
+uint32_t bleDiscMs = 0;
+const int BQN = 6; char bleQ[BQN][520]; volatile int bqHead = 0, bqTail = 0;   // командалар кезегі
+class BleSrvCB : public BLEServerCallbacks {
+  void onConnect(BLEServer* s, esp_ble_gatts_cb_param_t* p) override { bleConn = true; bleConnId = p->connect.conn_id; }
+  void onDisconnect(BLEServer* s) override { bleConn = false; bleReAdv = true; bleDiscMs = millis(); }
+};
+class BleRxCB : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic* c) override {
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+    String v = c->getValue(); const char* d = v.c_str(); size_t len = v.length();
+#else
+    std::string v = c->getValue(); const char* d = v.c_str(); size_t len = v.length();
+#endif
+    int nh = (bqHead + 1) % BQN; if (nh == bqTail) return;                 // кезек толы
+    len = min(len, (size_t)519); memcpy(bleQ[bqHead], d, len); bleQ[bqHead][len] = 0; bqHead = nh;
+  }
+};
+void bleInit() {
+  String name = "ROBOT-" + robotId;                                        // мысалы ROBOT-V15-3FA2C1
+  BLEDevice::init(name.c_str());
+  BLEDevice::setMTU(517);
+  bleSrv = BLEDevice::createServer(); bleSrv->setCallbacks(new BleSrvCB());
+  BLEService* svc = bleSrv->createService(NUS_SVC);
+  bleTx = svc->createCharacteristic(NUS_TX, BLECharacteristic::PROPERTY_NOTIFY); bleTx->addDescriptor(new BLE2902());
+  BLECharacteristic* rx = svc->createCharacteristic(NUS_RX, BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR);
+  rx->setCallbacks(new BleRxCB());
+  svc->start();
+  BLEAdvertising* adv = BLEDevice::getAdvertising(); adv->setScanResponse(true); adv->setMinPreferred(0x06);
+  BLEDevice::startAdvertising();
+  Serial.printf("Bluetooth: %s атымен көрінеді\n", name.c_str());
+}
+int bleChunk() { int m = bleSrv ? bleSrv->getPeerMTU(bleConnId) : 23; return constrain(m - 3, 20, 500); }
+void bleSend(const char* s, int n) {                                      // ұзын хабарды MTU бөліктеріне бөлу
+  if (!bleConn || !bleTx) return;
+  int ch = bleChunk();
+  for (int i = 0; i < n && bleConn; i += ch) {
+    int m = min(ch, n - i);
+    bleTx->setValue((uint8_t*)(s + i), m); bleTx->notify();
+    if (ch < 100) delay(4); else delay(1);
+  }
+}
+void bleStep() {
+  while (bqTail != bqHead) { handleCmd(bleQ[bqTail]); bqTail = (bqTail + 1) % BQN; }
+  if (bleReAdv && millis() - bleDiscMs > 300) { bleReAdv = false; BLEDevice::startAdvertising(); Serial.println("Bluetooth: байланыс үзілді, қайта күтуде"); }
 }
 
 // ================== MQTT ==================
@@ -535,7 +602,7 @@ void onMqtt(char* topic, byte* payload, unsigned int len) {
   static char buf[700]; len = min(len, (unsigned int)sizeof buf - 1); memcpy(buf, payload, len); buf[len] = 0; handleCmd(buf);
 }
 void mqttStep() {
-  if (apMode) { mqttOk = false; return; }
+  if (!cfg.link || apMode) { mqttOk = false; return; }
   if (!mqtt.connected()) {
     mqttOk = false;
     if (millis() - mqttTry > 3000 && WiFi.status() == WL_CONNECTED) {
@@ -636,7 +703,7 @@ poll();
 char telBuf[1500];
 void setupWeb() {
   server.on("/", []() { server.send_P(200, "text/html; charset=utf-8", PAGE); });
-  server.on("/data", []() { buildTel(telBuf, sizeof telBuf); server.send(200, "application/json", telBuf); });
+  server.on("/data", []() { buildTel(telBuf, sizeof telBuf, true); server.send(200, "application/json", telBuf); });
   server.on("/cmd", HTTP_POST, []() { String b = server.arg("plain"); server.send(200, "text/plain", "ok"); handleCmd(b.c_str()); });
   server.onNotFound([]() { server.send(404, "text/plain", "not found"); });
   server.begin();
@@ -672,8 +739,8 @@ void ledStep() {
 void setup() {
   Serial.begin(115200); delay(300);
   loadAll();
-  uint8_t mac[6]; WiFi.macAddress(mac);
-  char id[16]; snprintf(id, sizeof id, "V15-%02X%02X%02X", mac[3], mac[4], mac[5]); robotId = id;
+  uint64_t mac = ESP.getEfuseMac();                                         // MAC байттары: кіші байт бірінші
+  char id[16]; snprintf(id, sizeof id, "V15-%02X%02X%02X", (int)((mac >> 24) & 0xFF), (int)((mac >> 32) & 0xFF), (int)((mac >> 40) & 0xFF)); robotId = id;
   tCmd = "atu-v15/" + robotId + "/cmd"; tTel = "atu-v15/" + robotId + "/tel"; tSt = "atu-v15/" + robotId + "/st";
   Serial.printf("\nСӨЖ №3, 15-нұсқа. Робот ID: %s\n", robotId.c_str());
 
@@ -686,15 +753,17 @@ void setup() {
   sonarInit();
   imuOk = mpuInit();
   if (imuOk) { Serial.println("MPU-6050: калибрлеу 2 с, қозғалтпа"); calibrateGyro(); } else Serial.println("ҚАТЕ: MPU-6050 табылмады");
-  setupWifi(); setupWeb();
-  mqtt.setServer(MQTT_HOST, MQTT_PORT); mqtt.setCallback(onMqtt); mqtt.setBufferSize(1600);
+  if (cfg.link) {                                                          // Wi-Fi режимі
+    setupWifi(); setupWeb();
+    mqtt.setServer(MQTT_HOST, MQTT_PORT); mqtt.setCallback(onMqtt); mqtt.setBufferSize(1600);
+  } else { WiFi.mode(WIFI_OFF); bleInit(); }                               // Bluetooth режимі (әдепкі)
   ledSet('o'); lastSpd = millis();
 }
 
 void loop() {
-  server.handleClient();
+  if (cfg.link) { server.handleClient(); mqttStep(); } else bleStep();
   serialStep();
-  mqttStep();
+  if (linkRestartMs && millis() > linkRestartMs) ESP.restart();
   updateImu();
   updateOdometry();
   sonarStep();
@@ -709,12 +778,17 @@ void loop() {
   }
   if (evK == "done") { if (doneMs == 0) doneMs = millis(); } else doneMs = 0;
   ledStep();
-  if (millis() - telMs >= 200) {                                    // телеметрия 5 Гц
+  static uint8_t telCnt = 0;
+  uint32_t telPeriod = (!cfg.link && bleConn && bleChunk() < 100) ? 500 : 200;   // кіші MTU болса 2 Гц
+  if (millis() - telMs >= telPeriod) {                                     // телеметрия 5 Гц
     telMs = millis();
-    if (mqttOk || millis() - serialLinkMs < 10000) {
-      int n = buildTel(telBuf, sizeof telBuf);
+    bool ser = millis() - serialLinkMs < 10000;
+    if (mqttOk || ser || bleConn) {
+      bool full = (telCnt++ % 5) == 0;                                     // баптаулар 1 с сайын
+      int n = buildTel(telBuf, sizeof telBuf - 2, full || ser || mqttOk);
       if (mqttOk) mqtt.publish(tTel.c_str(), (const uint8_t*)telBuf, n, false);
-      if (millis() - serialLinkMs < 10000) { Serial.print('@'); Serial.println(telBuf); }
+      if (ser) { Serial.print('@'); Serial.println(telBuf); }
+      if (bleConn) { telBuf[n] = '\n'; bleSend(telBuf, n + 1); telBuf[n] = 0; }
     }
   }
   delay(1);

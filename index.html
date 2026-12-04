@@ -221,8 +221,9 @@
   <aside class="stack">
    <div class="panel stack">
     <h3 style="margin:0" data-t="lv_conn"></h3>
-    <div class="seg" style="--n:2" id="lvTr"><button data-tr="mqtt" aria-pressed="true">Wi-Fi<small>MQTT</small></button><button data-tr="usb" aria-pressed="false"><span data-t="lv_usb"></span><small>Web Serial</small></button></div>
-    <div id="lvMq" class="stack" style="gap:8px">
+    <div class="seg" style="--n:3" id="lvTr"><button data-tr="ble" aria-pressed="true">Bluetooth<small>BLE</small></button><button data-tr="mqtt" aria-pressed="false">Wi-Fi<small>MQTT</small></button><button data-tr="usb" aria-pressed="false">USB<small>Serial</small></button></div>
+    <p class="hint" id="lvBleH" data-t="lv_ble_h"></p>
+    <div id="lvMq" class="stack" style="gap:8px" hidden>
      <label><span class="lbl" data-t="lv_rid"></span><input id="lvId" placeholder="V15-3FA2C1" autocomplete="off" spellcheck="false" style="font:16px Archivo,system-ui,sans-serif;min-height:44px;padding:6px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--ink);width:100%;text-transform:uppercase"></label>
      <p class="hint" data-t="lv_rid_h"></p>
      <label><span class="lbl" data-t="lv_broker"></span><select id="lvBroker"><option value="wss://broker.hivemq.com:8884/mqtt">broker.hivemq.com</option><option value="wss://broker.emqx.io:8084/mqtt">broker.emqx.io</option></select></label>
@@ -243,6 +244,8 @@
    <details class="panel stack" id="lvSetup">
     <summary><b data-t="lv_setup"></b></summary>
     <div class="stack" style="gap:6px;margin-top:10px">
+     <label><span class="lbl" data-t="lv_link"></span><select id="lvLink"><option value="0" data-t="lv_link_ble"></option><option value="1" data-t="lv_link_wifi"></option></select></label>
+     <p class="hint" data-t="lv_link_h"></p>
      <label class="chk"><input type="checkbox" data-cfg="swapLR"><span data-t="lv_swapLR"></span></label>
      <label class="chk"><input type="checkbox" data-cfg="invL"><span data-t="lv_invL"></span></label>
      <label class="chk"><input type="checkbox" data-cfg="invR"><span data-t="lv_invR"></span></label>

@@ -16,14 +16,79 @@ const PAR = {
   bug: [['dw', 0.18, 0.45, 0.01], ['dhit', 0.25, 0.7, 0.01]]
 };
 
-const S = { tr: 'mqtt', conn: false, robot: false, tel: null, lastTel: 0, algo: 'apf', pick: 'goal', wps: [], trail: [], pts: [], evN: -1, tstN: -1, log: [], view: { cx: 1, cy: 0, half: 3 }, autoFit: true, spd: 50 };
+const S = { tr: 'ble', conn: false, robot: false, tel: null, lastTel: 0, algo: 'apf', pick: 'goal', wps: [], trail: [], pts: [], evN: -1, tstN: -1, log: [], view: { cx: 1, cy: 0, half: 3 }, autoFit: true, spd: 50 };
 try { const id = localStorage.getItem('v15rid'); if (id) $('lvId').value = id; const b = localStorage.getItem('v15broker'); if (b) $('lvBroker').value = b; } catch (e) {}
 
 /* ===== транспорт ===== */
 let mq = null, port = null, reader = null, writer = null, pingT = null;
+/* ---- Bluetooth LE (Nordic UART) ---- */
+const NUS = { svc: '6e400001-b5a3-f393-e0a9-e50e24dcca9e', rx: '6e400002-b5a3-f393-e0a9-e50e24dcca9e', tx: '6e400003-b5a3-f393-e0a9-e50e24dcca9e' };
+let bleDev = null, bleRx = null, bleTx = null, bleBuf = '', bleWant = false, bleRetry = null, bleDelay = 700, bleQ = Promise.resolve(), bleQn = 0, bleWasOn = false;
+function bleWrite(str) {
+  if (!bleRx) return;
+  const isDrive = str.startsWith('{"c":"drive"');
+  if (isDrive && bleQn > 2) return;                       // баяу болса, ескі қозғалыс командасын тастау
+  bleQn++;
+  bleQ = bleQ.then(() => bleRx.writeValueWithResponse(new TextEncoder().encode(str))).catch(() => {}).then(() => { bleQn--; });
+}
+function onBleData(e) {
+  bleBuf += new TextDecoder().decode(e.target.value);
+  let i; while ((i = bleBuf.indexOf('\n')) >= 0) {
+    const line = bleBuf.slice(0, i).trim(); bleBuf = bleBuf.slice(i + 1);
+    if (line[0] === '{') { try { onTel(JSON.parse(line)); } catch (er) {} }
+  }
+  if (bleBuf.length > 8000) bleBuf = '';
+}
+async function bleOpen(dev) {
+  const srv = await dev.gatt.connect();
+  const svc = await srv.getPrimaryService(NUS.svc);
+  bleRx = await svc.getCharacteristic(NUS.rx); bleTx = await svc.getCharacteristic(NUS.tx);
+  bleTx.addEventListener('characteristicvaluechanged', onBleData);
+  await bleTx.startNotifications();
+  bleBuf = ''; bleDelay = 700; S.conn = true; connBtn(); status('lv_st_wait', 'wait');
+  if (bleWasOn) addLog('reconn'); bleWasOn = true;
+}
+function bleScheduleRetry() {
+  clearTimeout(bleRetry); if (!bleWant || !bleDev) return;
+  status('lv_st_re', 'wait');
+  bleRetry = setTimeout(async () => {
+    try { await bleOpen(bleDev); } catch (e) { bleDelay = Math.min(bleDelay * 1.5, 4000); bleScheduleRetry(); }
+  }, bleDelay);
+}
+function onBleDisc() {
+  bleRx = bleTx = null; S.robot = false;
+  if (bleWant) { addLog('disc'); bleScheduleRetry(); } else { S.conn = false; connBtn(); status('lv_st_off', ''); }
+}
+async function bleConnect() {
+  if (!navigator.bluetooth) { status('lv_ble_no', 'bad'); return; }
+  try {
+    const dev = await navigator.bluetooth.requestDevice({ filters: [{ namePrefix: 'ROBOT-V15' }], optionalServices: [NUS.svc] });
+    bleDev = dev; bleWant = true; bleWasOn = false;
+    dev.addEventListener('gattserverdisconnected', onBleDisc);
+    status('lv_st_wait', 'wait');
+    try { localStorage.setItem('v15ble', dev.id); } catch (e) {}
+    await bleOpen(dev);
+  } catch (e) { if (bleDev && bleWant) bleScheduleRetry(); else status(e && e.name === 'NotFoundError' ? 'lv_st_off' : 'lv_st_err', e && e.name === 'NotFoundError' ? '' : 'bad'); }
+}
+async function bleAuto() {                                   // бет қайта ашылса: бұрын рұқсат берілген роботқа өзі қосылу
+  if (!navigator.bluetooth || !navigator.bluetooth.getDevices) return;
+  let id = null; try { id = localStorage.getItem('v15ble'); } catch (e) {}
+  if (!id) return;
+  try {
+    const ds = await navigator.bluetooth.getDevices(), dev = ds.find(d => d.id === id); if (!dev) return;
+    bleDev = dev; bleWant = true; bleWasOn = false; dev.addEventListener('gattserverdisconnected', onBleDisc);
+    S.tr = 'ble'; status('lv_st_re', 'wait');
+    try { await bleOpen(dev); } catch (e) {
+      if (dev.watchAdvertisements) { dev.addEventListener('advertisementreceived', async () => { if (!S.conn) { try { await bleOpen(dev); } catch (er) { bleScheduleRetry(); } } }); try { await dev.watchAdvertisements(); } catch (er) {} }
+      bleScheduleRetry();
+    }
+  } catch (e) {}
+}
+
 function send(o) {
   const s = JSON.stringify(o);
-  if (S.tr === 'mqtt' && mq && mq.connected) mq.publish(topic('cmd'), s);
+  if (S.tr === 'ble' && bleRx) bleWrite(s);
+  else if (S.tr === 'mqtt' && mq && mq.connected) mq.publish(topic('cmd'), s);
   else if (S.tr === 'usb' && writer) writer.write(new TextEncoder().encode(s + '\n')).catch(() => {});
 }
 const rid = () => $('lvId').value.trim().toUpperCase();
@@ -36,7 +101,8 @@ function loadMqtt() {
   });
 }
 async function connect() {
-  if (S.conn) return disconnect();
+  if (S.conn || bleWant) return disconnect();
+  if (S.tr === 'ble') return bleConnect();
   if (S.tr === 'mqtt') {
     if (!/^V15-[0-9A-F]{6}$/.test(rid())) { status('lv_st_need', 'bad'); return; }
     try { localStorage.setItem('v15rid', rid()); localStorage.setItem('v15broker', $('lvBroker').value); } catch (e) {}
@@ -81,6 +147,9 @@ async function readLoop() {
 }
 async function disconnect() {
   S.conn = false; S.robot = false; clearInterval(pingT);
+  bleWant = false; clearTimeout(bleRetry);
+  if (bleDev) { try { bleDev.gatt.disconnect(); } catch (e) {} bleDev = null; bleRx = bleTx = null; }
+  try { localStorage.removeItem('v15ble'); } catch (e) {}
   if (mq) { try { mq.end(true); } catch (e) {} mq = null; }
   if (reader) { try { await reader.cancel(); reader.releaseLock(); } catch (e) {} reader = null; }
   if (writer) { try { writer.releaseLock(); } catch (e) {} writer = null; }
@@ -89,14 +158,14 @@ async function disconnect() {
 }
 let stKey = 'lv_st_off', stCls = '', stArg = {};
 function status(k, cls, a = {}) { stKey = k; stCls = cls; stArg = a; const el = $('lvSt'); el.textContent = t(k, a); el.style.borderColor = cls === 'ok' ? 'var(--ok)' : cls === 'bad' ? 'var(--bad)' : cls === 'wait' ? 'var(--sig)' : 'var(--line)'; }
-function connBtn() { $('lvConnT').textContent = S.conn ? t('lv_disconnect') : t('lv_connect'); $('lvConn').className = S.conn ? '' : 'go'; }
+function connBtn() { const on = S.conn || bleWant; $('lvConnT').textContent = on ? t('lv_disconnect') : t('lv_connect'); $('lvConn').className = on ? '' : 'go'; }
 $('lvConn').addEventListener('click', connect);
 $('lvTr').addEventListener('click', e => {
-  const b = e.target.closest('button'); if (!b || S.conn) return;
+  const b = e.target.closest('button'); if (!b || S.conn || bleWant) return;
   for (const x of $('lvTr').children) x.setAttribute('aria-pressed', x === b);
-  S.tr = b.dataset.tr; $('lvMq').hidden = S.tr !== 'mqtt'; $('lvUsbH').hidden = S.tr !== 'usb';
+  S.tr = b.dataset.tr; $('lvMq').hidden = S.tr !== 'mqtt'; $('lvUsbH').hidden = S.tr !== 'usb'; $('lvBleH').hidden = S.tr !== 'ble';
 });
-setInterval(() => { if (S.robot && performance.now() - S.lastTel > 3000) { S.robot = false; status('lv_st_nor', 'wait'); addLog('disc'); } }, 1000);
+setInterval(() => { if (S.robot && performance.now() - S.lastTel > 3000) { S.robot = false; status(S.tr === 'ble' ? 'lv_st_re' : 'lv_st_nor', 'wait'); addLog('disc'); } }, 1000);
 
 /* ===== телеметрия ===== */
 function onTel(d) {
@@ -134,6 +203,8 @@ function drawLog() {
   }).join('');
 }
 function syncCfg(d) {
+  if (!d.cfg) return;
+  if (document.activeElement !== $('lvLink')) $('lvLink').value = String(d.cfg.link || 0);
   for (const c of document.querySelectorAll('[data-cfg]')) if (document.activeElement !== c) c.checked = !!d.cfg[c.dataset.cfg];
   for (const c of document.querySelectorAll('[data-num]')) if (document.activeElement !== c) c.value = d.cfg[c.dataset.num];
   if (d.par) for (const [k] of PAR[S.algo]) { const el = $('lp_' + k), o = $('lpo_' + k); if (el && document.activeElement !== el) { if (el.type === 'checkbox') el.checked = !!d.par[k]; else { el.value = d.par[k]; if (o) o.textContent = d.par[k]; } } }
@@ -297,6 +368,7 @@ function keyDrive() {
 }
 for (const c of document.querySelectorAll('[data-cfg]')) c.onchange = () => send({ c: 'set', k: c.dataset.cfg, v: c.checked ? 1 : 0 });
 for (const c of document.querySelectorAll('[data-num]')) c.onchange = () => send({ c: 'set', k: c.dataset.num, v: +c.value });
+$('lvLink').onchange = e => send({ c: 'set', k: 'link', v: +e.target.value });
 $('lvWifi').onclick = () => { if ($('lvWs').value) send({ c: 'wifi', s: $('lvWs').value, p: $('lvWp').value }); };
 
 /* ===== әдіс параметрлері ===== */
@@ -322,7 +394,7 @@ const ro = new ResizeObserver(() => render()); ro.observe($('lvWorld'));
 new MutationObserver(() => { readCol(); render(); }).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { readCol(); render(); });
 setInterval(() => { if (S.tel) mon(); }, 250);
-function boot() { readCol(); relang(); status('lv_st_off', ''); }
+function boot() { readCol(); relang(); status('lv_st_off', ''); bleAuto(); }
 if (document.readyState === 'loading') addEventListener('DOMContentLoaded', boot); else boot();
 setTimeout(() => { readCol(); relang(); }, 1600);
 window.v15live = { onTel, S };   // тестілеу үшін
