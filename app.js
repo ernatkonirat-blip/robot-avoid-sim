@@ -78,7 +78,7 @@ segBind('camSeg', 'cam', v => { st.cam = v; if (st.sim) { st.camX = st.sim.rb.x;
 segBind('spdSeg', 's', v => { st.speed = +v; });
 document.querySelector('.tabs').addEventListener('click', e => {
   const b = e.target.closest('.tab'); if (!b) return;
-  for (const x of document.querySelectorAll('.tab')) x.setAttribute('aria-pressed', x === b);
+  for (const x of b.parentElement.querySelectorAll('.tab')) x.setAttribute('aria-pressed', x === b);
   st.algo = b.dataset.algo; $('mlOcc').style.background = `var(${ALG[st.algo].c})`; buildParams(); reset();
 });
 

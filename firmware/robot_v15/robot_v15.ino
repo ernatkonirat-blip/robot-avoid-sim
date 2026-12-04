@@ -1,0 +1,721 @@
+/*
+  СӨЖ №3, 15-нұсқа — толық робот: APF, VFH, Bug2 автоматты режимде
+  ESP32 + L298N + 4 DC мотор (4WD) + MPU-6050 + 2 × LM393 + 5 × HC-SR04 + RGB LED
+  Ернат Маратұлы, РиРС 23-11
+
+  Басқару жолдары (бәрі бір JSON командаларын қолданады):
+    1) GitHub сайты:  https://ernatkonirat-blip.github.io/robot-avoid-sim/#live
+         - Wi-Fi арқылы (MQTT, интернет керек): робот үй Wi-Fi-ына немесе телефон хотспотына қосылады
+         - USB кабель арқылы (Web Serial, Chrome/Edge): интернетсіз де жұмыс істейді
+    2) Роботтың өз беті:  ROBOT-V15 желісі → http://192.168.4.1  (немесе үй желісіндегі IP)
+
+  Қажетті кітапхана (Library Manager): PubSubClient (Nick O'Leary). Қалғандары ESP32 платасымен келеді.
+
+  Пиндер:
+    L298N  сол ENA 25, IN1 26, IN2 27 | оң ENB 32, IN3 33, IN4 4
+    LM393  сол DO 14, оң DO 5           | MPU-6050 SDA 21, SCL 22
+    HC-SR04 (−90°, −45°, 0°, +45°, +90°) TRIG 16, 17, 18, 19, 23 | ECHO 34, 35, 36, 39, 13 (1 кОм + 2 кОм бөлгіш)
+    RGB LED (ортақ катод, 220 Ом) R 15, G 2, B 12
+*/
+#include <WiFi.h>
+#include <WebServer.h>
+#include <ESPmDNS.h>
+#include <Wire.h>
+#include <Preferences.h>
+#include <PubSubClient.h>
+
+// ================== Баптаулар ==================
+const char* AP_SSID   = "ROBOT-V15";
+const char* AP_PASS   = "12345678";
+const char* MQTT_HOST = "broker.hivemq.com";   // сайттағы брокермен бірдей болуы керек
+const int   MQTT_PORT = 1883;
+const bool  LED_COMMON_ANODE = false;          // ортақ анодты RGB LED болса — true
+
+// ================== Пиндер ==================
+const int ENA = 25, IN1 = 26, IN2 = 27, ENB = 32, IN3 = 33, IN4 = 4;
+const int ENC_L = 14, ENC_R = 5, SDA_PIN = 21, SCL_PIN = 22;
+const int LED_R = 15, LED_G = 2, LED_B = 12;
+const int NS = 5;
+const int TRIG[NS] = {16, 17, 18, 19, 23};
+const int ECHO[NS] = {34, 35, 36, 39, 13};
+const float SONAR_ANG[NS] = {-90, -45, 0, 45, 90};
+
+// ================== Робот геометриясы ==================
+const float ROBOT_R = 0.17;      // қоршаушы радиус, м
+const float TRACK_B = 0.17;      // сол/оң жұп арасы, м
+const float SONAR_OFF = 0.11;    // датчиктің центрден қашықтығы, м
+const float SONAR_MAX = 4.0;
+
+// ================== Сақталатын баптаулар (NVS) ==================
+struct Cfg {
+  uint8_t swapLR = 0, invL = 0, invR = 0, gyroRev = 0, guard = 1;
+  float wheelR = 0.0325; int slots = 20;
+  int pwmMin = 38;               // моторлар қозғала бастайтын ең аз PWM, %
+  float vReal = 0.45;            // 100 % PWM кезіндегі нақты жылдамдық, м/с
+};
+struct Par {
+  float vmax = 0.20;             // автоматты режимдегі ең үлкен жылдамдық, м/с
+  float katt = 1.0, krep = 0.15, d0 = 0.40; uint8_t escape = 0;   // APF
+  float tau = 3.0, win = 1.4; int smax = 16; float safety = 0.08; // VFH
+  float dw = 0.25, dhit = 0.40;                                  // Bug2
+};
+Cfg cfg; Par par;
+Preferences prefs;
+String staSsid = "", staPass = "";
+String robotId;
+
+void saveAll() {
+  prefs.begin("v15", false);
+  prefs.putBytes("cfg", &cfg, sizeof cfg); prefs.putBytes("par", &par, sizeof par);
+  prefs.putString("ss", staSsid); prefs.putString("sp", staPass);
+  prefs.end();
+}
+void loadAll() {
+  prefs.begin("v15", true);
+  if (prefs.getBytesLength("cfg") == sizeof cfg) prefs.getBytes("cfg", &cfg, sizeof cfg);
+  if (prefs.getBytesLength("par") == sizeof par) prefs.getBytes("par", &par, sizeof par);
+  staSsid = prefs.getString("ss", ""); staPass = prefs.getString("sp", "");
+  prefs.end();
+}
+
+// ================== RGB LED ==================
+char ledCode = 'o';
+void ledSet(char c) {
+  ledCode = c;
+  bool r = (c == 'r' || c == 'y' || c == 'w' || c == 'm'), g = (c == 'g' || c == 'y' || c == 'w' || c == 'c'), b = (c == 'b' || c == 'w' || c == 'c' || c == 'm');
+  digitalWrite(LED_R, r ^ LED_COMMON_ANODE); digitalWrite(LED_G, g ^ LED_COMMON_ANODE); digitalWrite(LED_B, b ^ LED_COMMON_ANODE);
+}
+
+// ================== PWM және моторлар ==================
+const int PWM_FREQ = 1000, PWM_BITS = 8;
+void pwmInit() {
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcAttach(ENA, PWM_FREQ, PWM_BITS); ledcAttach(ENB, PWM_FREQ, PWM_BITS);
+#else
+  ledcSetup(0, PWM_FREQ, PWM_BITS); ledcAttachPin(ENA, 0);
+  ledcSetup(1, PWM_FREQ, PWM_BITS); ledcAttachPin(ENB, 1);
+#endif
+}
+void pwmWrite(int pin, int duty) {
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcWrite(pin, duty);
+#else
+  ledcWrite(pin == ENA ? 0 : 1, duty);
+#endif
+}
+volatile int dirL = 0, dirR = 0;
+int cmdL = 0, cmdR = 0;
+void channel(bool chanA, int p) {
+  int en = chanA ? ENA : ENB, a = chanA ? IN1 : IN3, b = chanA ? IN2 : IN4;
+  p = constrain(p, -100, 100);
+  digitalWrite(a, p > 0); digitalWrite(b, p < 0);
+  pwmWrite(en, map(abs(p), 0, 100, 0, 255));
+}
+void drive(int l, int r) {                 // l, r: −100…100 %, логикалық сол/оң
+  cmdL = constrain(l, -100, 100); cmdR = constrain(r, -100, 100);
+  dirL = (cmdL > 0) - (cmdL < 0); dirR = (cmdR > 0) - (cmdR < 0);
+  int pl = cfg.invL ? -cmdL : cmdL, pr = cfg.invR ? -cmdR : cmdR;
+  if (cfg.swapLR) { channel(true, pr); channel(false, pl); } else { channel(true, pl); channel(false, pr); }
+}
+void stopAll() { drive(0, 0); }
+int speedToPct(float v) {                  // м/с → PWM %, өлі аймақты өтеу
+  if (fabs(v) < 0.01) return 0;
+  float u = min(1.0f, (float)(fabs(v) / cfg.vReal));
+  int p = cfg.pwmMin + (int)((100 - cfg.pwmMin) * u);
+  return v > 0 ? p : -p;
+}
+void driveVW(float v, float w) {           // (4)–(5): v, ω → сол/оң жылдамдықтар
+  drive(speedToPct(v - w * TRACK_B / 2), speedToPct(v + w * TRACK_B / 2));
+}
+
+// ================== Энкодерлер ==================
+volatile long ticksL = 0, ticksR = 0;
+volatile uint32_t lastL = 0, lastR = 0;
+const uint32_t DEBOUNCE_US = 1500;
+void IRAM_ATTR isrL() { uint32_t t = micros(); if (t - lastL > DEBOUNCE_US) { lastL = t; ticksL += (dirL >= 0 ? 1 : -1); } }
+void IRAM_ATTR isrR() { uint32_t t = micros(); if (t - lastR > DEBOUNCE_US) { lastR = t; ticksR += (dirR >= 0 ? 1 : -1); } }
+void readTicks(long &l, long &r) { noInterrupts(); l = ticksL; r = ticksR; interrupts(); }
+float mPerTick() { return 2.0 * PI * cfg.wheelR / cfg.slots; }
+
+// ================== MPU-6050 ==================
+const uint8_t MPU = 0x68;
+bool imuOk = false;
+float gzBias = 0, yawDeg = 0, ax = 0, ay = 0, az = 0, gz = 0, tempC = 0;
+uint32_t lastImuUs = 0;
+void mpuWrite(uint8_t reg, uint8_t val) { Wire.beginTransmission(MPU); Wire.write(reg); Wire.write(val); Wire.endTransmission(); }
+bool mpuInit() {
+  Wire.begin(SDA_PIN, SCL_PIN, 400000);
+  Wire.beginTransmission(MPU); if (Wire.endTransmission() != 0) return false;
+  mpuWrite(0x6B, 0x00); mpuWrite(0x1A, 0x03); mpuWrite(0x1B, 0x00); mpuWrite(0x1C, 0x00);
+  delay(100); return true;
+}
+void mpuRead() {
+  Wire.beginTransmission(MPU); Wire.write(0x3B); Wire.endTransmission(false);
+  if (Wire.requestFrom(MPU, (uint8_t)14) != 14) return;
+  int16_t v[7];
+  for (int i = 0; i < 7; i++) { int hi = Wire.read(); int lo = Wire.read(); v[i] = (int16_t)((hi << 8) | lo); }
+  ax = v[0] / 16384.0; ay = v[1] / 16384.0; az = v[2] / 16384.0; tempC = v[3] / 340.0 + 36.53;
+  gz = (v[6] / 131.0 - gzBias) * (cfg.gyroRev ? -1 : 1);
+}
+void calibrateGyro() {
+  if (!imuOk) return;
+  stopAll(); delay(300);
+  double s = 0; int n = 0; gzBias = 0; uint8_t rev = cfg.gyroRev; cfg.gyroRev = 0;
+  uint32_t t0 = millis();
+  while (millis() - t0 < 2000) { mpuRead(); s += gz; n++; delay(5); }
+  cfg.gyroRev = rev; gzBias = s / n; lastImuUs = micros();
+}
+void updateImu() {
+  if (!imuOk) return;
+  uint32_t t = micros(); float dt = (t - lastImuUs) * 1e-6; lastImuUs = t;
+  mpuRead(); if (fabs(gz) < 0.3) gz = 0;
+  yawDeg += gz * dt;
+}
+
+// ================== Одометрия (Dead Reckoning) ==================
+float px = 0, py = 0, vL = 0, vR = 0, vLin = 0, wAng = 0;
+long odoL = 0, odoR = 0, spdL = 0, spdR = 0; uint32_t lastSpd = 0;
+float theta() { return yawDeg * DEG_TO_RAD; }
+void updateOdometry() {
+  long l, r; readTicks(l, r);
+  float d = ((l - odoL) + (r - odoR)) * 0.5 * mPerTick();
+  odoL = l; odoR = r;
+  px += d * cos(theta()); py += d * sin(theta());     // (1)–(3)
+  if (millis() - lastSpd >= 200) {
+    float dt = (millis() - lastSpd) / 1000.0; lastSpd = millis();
+    vL = (l - spdL) * mPerTick() / dt; vR = (r - spdR) * mPerTick() / dt; spdL = l; spdR = r;
+    vLin = (vL + vR) / 2; wAng = gz * DEG_TO_RAD;
+  }
+}
+
+// ================== HIMM сенімділік торы (8 × 8 м, ұяшық 0,1 м, старт центрде) ==================
+const int GN = 80; const float GS = 0.1, GO = 4.0;
+uint8_t grid[GN * GN];
+int cellIdx(float x, float y) { int cx = (int)floor((x + GO) / GS), cy = (int)floor((y + GO) / GS); return (cx < 0 || cy < 0 || cx >= GN || cy >= GN) ? -1 : cy * GN + cx; }
+void himmUpdate(int i, float d) {
+  float a = theta() + SONAR_ANG[i] * DEG_TO_RAD, sx = px + SONAR_OFF * cos(a), sy = py + SONAR_OFF * sin(a);
+  float dd = d < 0 ? SONAR_MAX : d, lim = min(dd, 2.5f);
+  for (float t = 0.05; t < lim - 0.06; t += GS * 0.9) { int k = cellIdx(sx + t * cos(a), sy + t * sin(a)); if (k >= 0 && grid[k] > 0) grid[k]--; }
+  if (d > 0 && d < 2.5) { int k = cellIdx(sx + d * cos(a), sy + d * sin(a)); if (k >= 0) grid[k] = min(15, grid[k] + 3); }
+}
+
+// ================== 5 × HC-SR04 ==================
+const uint32_t SONAR_TIMEOUT_US = 25000, SONAR_GAP_MS = 12;
+volatile uint32_t echoRise = 0, echoFall = 0; volatile bool echoDone = false; volatile int sonarCur = 0;
+float sonarD[NS]; uint32_t sonarT[NS]; uint32_t sonarTrigUs = 0, sonarNextMs = 0; bool sonarWaiting = false;
+void IRAM_ATTR echoIsr() {
+  uint32_t t = micros();
+  if (digitalRead(ECHO[sonarCur])) echoRise = t; else if (echoRise && !echoDone) { echoFall = t; echoDone = true; }
+}
+void sonarFire(int i) {
+  for (int k = 0; k < NS; k++) detachInterrupt(digitalPinToInterrupt(ECHO[k]));
+  sonarCur = i; echoRise = 0; echoFall = 0; echoDone = false;
+  attachInterrupt(digitalPinToInterrupt(ECHO[i]), echoIsr, CHANGE);
+  digitalWrite(TRIG[i], LOW); delayMicroseconds(2); digitalWrite(TRIG[i], HIGH); delayMicroseconds(10); digitalWrite(TRIG[i], LOW);
+  sonarTrigUs = micros(); sonarWaiting = true;
+}
+void sonarInit() { for (int i = 0; i < NS; i++) { pinMode(TRIG[i], OUTPUT); digitalWrite(TRIG[i], LOW); pinMode(ECHO[i], INPUT); sonarD[i] = -1; sonarT[i] = 0; } }
+void sonarStep() {
+  if (sonarWaiting) {
+    int i = sonarCur;
+    if (echoDone || micros() - sonarTrigUs > SONAR_TIMEOUT_US + 2000) {
+      uint32_t te = echoDone ? echoFall - echoRise : 0;
+      if (echoDone && te > 100 && te < SONAR_TIMEOUT_US) { sonarT[i] = te; sonarD[i] = te * 343.0e-6 / 2.0; } else { sonarT[i] = 0; sonarD[i] = -1; }
+      himmUpdate(i, sonarD[i]);
+      sonarWaiting = false; sonarNextMs = millis() + SONAR_GAP_MS; sonarCur = (i + 1) % NS;
+    }
+  } else if ((int32_t)(millis() - sonarNextMs) >= 0) sonarFire(sonarCur);
+}
+float rd(int i) { return sonarD[i] < 0 ? SONAR_MAX : sonarD[i]; }
+float frontMin() { return min(rd(2), min(rd(1), rd(3)) * 0.8f); }
+
+// ================== Оқиғалар ==================
+uint16_t evN = 0; String evK = ""; float evA = 0;
+void event(const char* k, float a = 0) { evN++; evK = k; evA = a; Serial.printf("[оқиға] %s %.2f\n", k, a); }
+
+// ================== Режимдер ==================
+enum Mode { MANUAL, AUTO, DIST, TURN };
+Mode mode = MANUAL;
+enum Algo { APF, VFH, BUG };
+Algo algo = APF;
+int speedPct = 50;
+uint32_t lastCmdMs = 0, guardMs = 0;
+const uint32_t LINK_TIMEOUT = 450;
+// тест нәтижесі: [түрі, a, b, c]  1 — 1 м (сол м, оң м, ауытқу °), 2 — бұрылыс (бұрыш, мақсат, қате)
+float tst[4] = {0, 0, 0, 0}; uint16_t tstN = 0;
+long dL0, dR0; float yaw0, tgt; uint32_t modeT0;
+
+// ---- маршрут нүктелері ----
+const int MAXWP = 20;
+float wpx[MAXWP], wpy[MAXWP]; int nwp = 0, iwp = 0;
+uint32_t autoT0 = 0;
+
+// ---- алгоритм күйлері ----
+float Ffx = 0, Ffy = 0; bool Fhas = false; int turnSign = 0; bool lmFlag = false;
+struct { bool on = false; int sign = 1; float dTrap = 0; uint32_t t0 = 0; } esc;
+float FaX, FaY, FrX, FrY, Fx, Fy;                   // телеметрияға
+int prevK = -1, ksOut = -1, ktOut = -1;              // VFH
+struct { bool follow = false; float m0x, m0y, hx, hy, dHit, travelled; int hits, leaves, retries; float lostT; } bug;
+float hist[72];
+const int POSEN = 80; float poseX[POSEN], poseY[POSEN]; int poseI = 0, poseCnt = 0; uint32_t poseMs = 0;   // 4 с, 50 мс сайын
+const int STKN = 30; float stkX[STKN], stkY[STKN]; int stkI = 0, stkCnt = 0; uint32_t stkMs = 0;      // 15 с, 0,5 с сайын
+
+float wrapA(float a) { while (a > PI) a -= 2 * PI; while (a < -PI) a += 2 * PI; return a; }
+
+void resetSegment() {
+  Fhas = false; turnSign = 0; lmFlag = false; esc.on = false; prevK = -1;
+  bug.follow = false; bug.m0x = px; bug.m0y = py; bug.travelled = 0; bug.lostT = 0; bug.retries = 0;
+  poseCnt = 0; stkCnt = 0;
+}
+void startAuto() {
+  if (nwp == 0) return;
+  iwp = 0; mode = AUTO; autoT0 = millis(); bug.hits = bug.leaves = 0; resetSegment();
+  event("start", nwp);
+}
+void stopAuto(const char* why) { stopAll(); mode = MANUAL; event(why, iwp); }
+
+// ---------- APF ----------
+void ctrlAPF(float gx, float gy, float &v, float &w) {
+  float th = theta(), dx = gx - px, dy = gy - py, dg = hypot(dx, dy), sat = min(dg, 1.5f);
+  FaX = par.katt * sat * dx / max(dg, 1e-3f); FaY = par.katt * sat * dy / max(dg, 1e-3f);
+  FrX = FrY = 0;
+  float rad = par.d0 + ROBOT_R;
+  int c0 = (int)floor((px - rad + GO) / GS), c1 = (int)floor((px + rad + GO) / GS), r0 = (int)floor((py - rad + GO) / GS), r1 = (int)floor((py + rad + GO) / GS);
+  for (int cy = max(0, r0); cy <= min(GN - 1, r1); cy++) for (int cx = max(0, c0); cx <= min(GN - 1, c1); cx++) {
+    int c = grid[cy * GN + cx]; if (c < 3) continue;
+    float ox = (cx + 0.5) * GS - GO, oy = (cy + 0.5) * GS - GO, dc = hypot(px - ox, py - oy);
+    float d = max(dc - ROBOT_R, 0.04f); if (d >= par.d0 || dc < 1e-3) continue;
+    float mag = par.krep * (c / 15.0) * (1 / d - 1 / par.d0) / (d * d) * GS;   // Хатиб
+    FrX += mag * (px - ox) / dc; FrY += mag * (py - oy) / dc;
+  }
+  float fx = FaX + FrX, fy = FaY + FrY;
+  if (Fhas) { fx = 0.7 * Ffx + 0.3 * fx; fy = 0.7 * Ffy + 0.3 * fy; }
+  Ffx = fx; Ffy = fy; Fhas = true;
+  // жергілікті минимум: 4 с ішінде 0,3 м-ден аз жылжу
+  bool trapped = false;
+  if (poseCnt >= POSEN) { int o = poseI % POSEN; trapped = hypot(px - poseX[o], py - poseY[o]) < 0.3 && dg > 0.3; }
+  if (trapped && !lmFlag) { lmFlag = true; event("lm"); }
+  if (!trapped) lmFlag = false;
+  float frm = hypot(FrX, FrY);
+  if (par.escape && trapped && !esc.on) { esc.on = true; esc.dTrap = dg; esc.t0 = millis(); esc.sign = (FrX * dy - FrY * dx) >= 0 ? 1 : -1; event("esc"); }
+  if (esc.on) {
+    float nx = frm > 1e-3 ? FrX / frm : -dx / dg, ny = frm > 1e-3 ? FrY / frm : -dy / dg, k = constrain((frm - 0.5) * 1.5, -0.7, 0.7);
+    fx = esc.sign * -ny + nx * k; fy = esc.sign * nx + ny * k;
+    bool freeDir = (FaX * nx + FaY * ny) > -0.1 * hypot(FaX, FaY);
+    if ((dg < esc.dTrap - 0.5 && freeDir) || millis() - esc.t0 > 40000) { esc.on = false; Fhas = false; event("esc_end"); }
+  }
+  Fx = fx; Fy = fy;
+  float psi = atan2(fy, fx), e = wrapA(psi - th), Fm = hypot(fx, fy), front = min(rd(2), min(rd(1), rd(3)));
+  v = par.vmax * max(0.0f, cosf(e)) * constrain(Fm / 0.8, 0.2, 1.0) * constrain((front - 0.1) / 0.5, 0.0, 1.0);
+  if (fabs(e) > 1.2) v = 0;
+  if (fabs(e) > 2.3) { if (!turnSign) turnSign = e >= 0 ? 1 : -1; w = 1.6 * turnSign; } else { turnSign = 0; w = 3.0 * e; }
+}
+
+// ---------- VFH ----------
+void ctrlVFH(float gx, float gy, float &v, float &w) {
+  const int n = 72; const float al = 2 * PI / n;
+  float th = theta(), dgoal = hypot(gx - px, gy - py), ws = par.win;
+  float h[n]; for (int k = 0; k < n; k++) h[k] = 0;
+  int c0 = (int)floor((px - ws + GO) / GS), c1 = (int)floor((px + ws + GO) / GS), r0 = (int)floor((py - ws + GO) / GS), r1 = (int)floor((py + ws + GO) / GS);
+  for (int cy = max(0, r0); cy <= min(GN - 1, r1); cy++) for (int cx = max(0, c0); cx <= min(GN - 1, c1); cx++) {
+    int c = grid[cy * GN + cx]; if (!c) continue;
+    float x = (cx + 0.5) * GS - GO - px, y = (cy + 0.5) * GS - GO - py, d = hypot(x, y);
+    if (d > ws || d < 0.05 || d > dgoal + 0.25) continue;
+    float m = (c / 15.0) * (c / 15.0) * (1 - d / ws);                 // m = c²(a − b·d)
+    float beta = atan2(y, x), gam = asin(min(1.0f, (ROBOT_R + par.safety) / d));   // VFH+ кеңейту
+    int k0 = (int)floor((beta - gam) / al), k1 = (int)floor((beta + gam) / al);
+    for (int k = k0; k <= k1; k++) h[((k % n) + n) % n] += m;
+  }
+  const int l = 2;
+  for (int k = 0; k < n; k++) { float s = 0; for (int i = -l; i <= l; i++) s += (l + 1 - abs(i)) * h[(k + i + n) % n]; hist[k] = s / (2 * l + 1); }
+  auto sec = [&](float a) { int k = (int)lround(a / al); return ((k % n) + n) % n; };
+  int kt = sec(atan2(gy - py, gx - px)), kh = sec(th);
+  bool fr[n]; int nfree = 0; for (int k = 0; k < n; k++) { fr[k] = hist[k] < par.tau; nfree += fr[k]; }
+  int cand[60]; int nc = 0;
+  if (nfree == n) cand[nc++] = kt;
+  else if (nfree > 0) {
+    int st = 0; while (fr[st]) st++;
+    for (int i = 1; i <= n && nc < 57; i++) {
+      int k = (st + i) % n;
+      if (fr[k] && !fr[(k - 1 + n) % n]) {
+        int len = 0; while (fr[(k + len) % n] && len < n) len++;
+        int kl = k, kr = (k + len - 1) % n;
+        if (len >= par.smax) {
+          cand[nc++] = (kl + par.smax / 2) % n; cand[nc++] = (kr - par.smax / 2 + n) % n;
+          int off = (kt - kl + n) % n; if (off >= par.smax / 2 && off <= len - 1 - par.smax / 2) cand[nc++] = kt;
+        } else cand[nc++] = (kl + len / 2) % n;
+      }
+    }
+  }
+  auto dk = [&](int a, int b) { int d = abs(a - b) % n; return min(d, n - d); };
+  int best = -1; float bc = 1e9;
+  for (int i = 0; i < nc; i++) { float c = 5 * dk(cand[i], kt) + 2 * dk(cand[i], kh) + 2 * (prevK < 0 ? 0 : dk(cand[i], prevK)); if (c < bc) { bc = c; best = cand[i]; } }
+  ktOut = kt * 5; ksOut = best < 0 ? -1 : best * 5;
+  if (best < 0) { prevK = -1; v = 0; w = 1.6; return; }                 // бос сектор жоқ: орнында бұрылу
+  prevK = best;
+  float e = wrapA(best * al - th), hc = min(hist[kh], par.tau * 2);
+  v = par.vmax * (1 - hc / (par.tau * 2.2)) * max(0.0f, cosf(e));
+  if (fabs(e) > 1.0) v = 0;
+  float front = min(rd(2), min(rd(1), rd(3)));
+  v *= constrain((front - 0.08) / 0.4, 0.0, 1.0);
+  w = 3.0 * e;
+}
+
+// ---------- Bug2 ----------
+const char* bugSt = "GOAL";
+void ctrlBug(float gx, float gy, float &v, float &w) {
+  float th = theta(), dg = hypot(gx - px, gy - py), ag = atan2(gy - py, gx - px);
+  float R0 = rd(0), R1 = rd(1), R2 = rd(2), R3 = rd(3);
+  float ahead = min(R2, min(R1, R3) * 1.45f);
+  if (!bug.follow) {
+    float e = wrapA(ag - th);
+    if (ahead < par.dhit && fabs(e) < 0.6) {
+      bug.follow = true; bug.hx = px; bug.hy = py; bug.dHit = dg; bug.travelled = 0; bug.hits++; bug.lostT = 0;
+      event("hit", bug.hits);
+    } else {
+      float front = min(R2, min(R1, R3) * 1.1f);
+      v = par.vmax * max(0.0f, cosf(e)) * constrain((front - 0.1) / 0.5, 0.15, 1.0); if (fabs(e) > 1.0) v = 0;
+      w = 3.0 * e; bugSt = "GOAL"; return;
+    }
+  }
+  float mx = gx - bug.m0x, my = gy - bug.m0y, ml = max((float)hypot(mx, my), 1e-3f);
+  float dLine = fabs((px - bug.m0x) * my - (py - bug.m0y) * mx) / ml;
+  bug.travelled += fabs(vLin) * 0.05;
+  if (bug.travelled > 0.4 && dLine < 0.12 && dg < bug.dHit - 0.15) {
+    float clear = min(R2, min(R1, R3));
+    float eg = fabs(wrapA(ag - th));
+    if (clear > par.dhit + 0.15 || clear > dg || eg > 0.8) {     // мақсат бағыты бос
+      bug.follow = false; bug.leaves++; event("leave", bug.leaves);
+      v = 0; w = 3 * wrapA(ag - th); bugSt = "LEAVE"; return;
+    }
+  }
+  if (bug.travelled > 1.5 && hypot(px - bug.hx, py - bug.hy) < 0.2) {
+    if (bug.retries >= 1) { stopAuto("nopath"); v = w = 0; return; }
+    bug.retries++; bug.follow = false; bug.m0x = px; bug.m0y = py; event("retH"); v = w = 0; return;
+  }
+  float right = min(R0, R1 * 0.7071f);
+  bool corner = R2 < par.dw + 0.15 || R3 < par.dw * 0.85 || R1 < par.dw * 0.75;
+  if (!(right > par.dw * 1.7)) bug.lostT = 0;
+  if (corner) { v = 0; w = 1.7; bugSt = "CORNER"; }
+  else if (right > par.dw * 1.7) {
+    v = par.vmax * 0.45; w = -1.25; bugSt = "LOST"; bug.lostT += 0.05;
+    if (bug.lostT > 3.5) { bug.follow = false; bug.m0x = px; bug.m0y = py; bug.lostT = 0; event("lost"); }
+  } else { float e = par.dw - right; w = constrain(4.5 * e, -1.5, 1.5); v = par.vmax * constrain((R2 - par.dw) / 0.6, 0.35, 0.85); bugSt = "FOLLOW"; }
+}
+
+// ---------- Автоматты режим: 20 Гц ----------
+uint32_t ctrlMs = 0;
+void autoStep() {
+  if (millis() - poseMs >= 50) { poseMs = millis(); poseX[poseI % POSEN] = px; poseY[poseI % POSEN] = py; poseI++; if (poseCnt < POSEN) poseCnt++; }
+  float gx = wpx[iwp], gy = wpy[iwp], dg = hypot(gx - px, gy - py);
+  if (dg < 0.15) {
+    event("wp", iwp + 1);
+    if (++iwp >= nwp) { stopAll(); mode = MANUAL; event("done", (millis() - autoT0) / 1000.0); return; }
+    resetSegment(); return;
+  }
+  if (millis() - stkMs >= 500) {                                     // 15 с бойы 0,25 м-ден аз жылжыса — тұрып қалды
+    stkMs = millis(); stkX[stkI % STKN] = px; stkY[stkI % STKN] = py; stkI++; if (stkCnt < STKN) stkCnt++;
+    if (stkCnt >= STKN) { float mx = 0; int o = stkI % STKN; for (int k = 0; k < STKN; k++) mx = max(mx, (float)hypot(stkX[k] - stkX[o], stkY[k] - stkY[o])); if (mx < 0.25) { stopAuto("stuck"); return; } }
+  }
+  if (millis() - autoT0 > 180000) { stopAuto("timeout"); return; }
+  float v = 0, w = 0;
+  if (algo == APF) ctrlAPF(gx, gy, v, w); else if (algo == VFH) ctrlVFH(gx, gy, v, w); else ctrlBug(gx, gy, v, w);
+  if (mode != AUTO) return;
+  if (rd(2) < 0.12 && v > 0) v = 0;                                  // соңғы қорғаныс
+  driveVW(v, constrain(w, -2.0, 2.0));
+}
+
+// ---------- Сынақтар ----------
+void startDist(float m) { readTicks(dL0, dR0); yaw0 = yawDeg; tgt = m; modeT0 = millis(); mode = DIST; }
+void startTurn(float deg) { yaw0 = yawDeg; tgt = yawDeg + deg; modeT0 = millis(); mode = TURN; }
+void testStep() {
+  if (mode == DIST) {
+    long l, r; readTicks(l, r); float d = ((l - dL0) + (r - dR0)) * 0.5 * mPerTick();
+    if (d >= tgt || millis() - modeT0 > 10000) { stopAll(); mode = MANUAL; tst[0] = 1; tst[1] = (l - dL0) * mPerTick(); tst[2] = (r - dR0) * mPerTick(); tst[3] = yawDeg - yaw0; tstN++; }
+    else { float c = constrain((yawDeg - yaw0) * 2.0, -15.0, 15.0); drive(speedPct + c, speedPct - c); }
+  } else if (mode == TURN) {
+    float e = tgt - yawDeg;
+    if (fabs(e) < 2.0 || millis() - modeT0 > 6000) { stopAll(); mode = MANUAL; tst[0] = 2; tst[1] = yawDeg - yaw0; tst[2] = tgt - yaw0; tst[3] = e; tstN++; }
+    else { int p = constrain((int)(fabs(e) * 1.2) + 35, 35, speedPct + 20); if (e > 0) drive(-p, p); else drive(p, -p); }
+  }
+}
+
+void resetPose() { noInterrupts(); ticksL = ticksR = 0; interrupts(); odoL = odoR = spdL = spdR = 0; px = py = 0; yawDeg = 0; memset(grid, 0, sizeof grid); }
+
+// ================== Командалар (JSON) ==================
+// {"c":"drive","l":50,"r":50} {"c":"stop"} {"c":"speed","v":60} {"c":"act","a":"f|g|h|r|c"}
+// {"c":"algo","a":"apf|vfh|bug"} {"c":"go","pts":[[1.5,0],[2,1]]} {"c":"set","k":"swapLR","v":1}
+// {"c":"par","k":"krep","v":0.2} {"c":"wifi","s":"SSID","p":"PASS"}
+bool jstr(const char* j, const char* key, char* out, int n) {
+  char pat[24]; snprintf(pat, sizeof pat, "\"%s\"", key);
+  const char* p = strstr(j, pat); if (!p) return false;
+  p = strchr(p + strlen(pat), ':'); if (!p) return false; p++;
+  while (*p == ' ') p++; if (*p != '"') return false; p++;
+  int i = 0; while (*p && *p != '"' && i < n - 1) { if (*p == '\\' && p[1]) p++; out[i++] = *p++; } out[i] = 0; return true;
+}
+bool jnum(const char* j, const char* key, float &v) {
+  char pat[24]; snprintf(pat, sizeof pat, "\"%s\"", key);
+  const char* p = strstr(j, pat); if (!p) return false;
+  p = strchr(p + strlen(pat), ':'); if (!p) return false;
+  v = atof(p + 1); return true;
+}
+void handleCmd(const char* j) {
+  char c[16] = "", a[40] = ""; float v = 0;
+  if (!jstr(j, "c", c, sizeof c)) return;
+  if (!strcmp(c, "drive")) {
+    if (mode != MANUAL) return;
+    float l = 0, r = 0; jnum(j, "l", l); jnum(j, "r", r);
+    if (cfg.guard && l > 0 && r > 0 && frontMin() < 0.20) { l = r = 0; if (millis() - guardMs > 1000) event("guard"); guardMs = millis(); }
+    drive((int)l, (int)r); lastCmdMs = millis();
+  } else if (!strcmp(c, "stop")) { stopAll(); if (mode != MANUAL) event("stopped", iwp); mode = MANUAL; }
+  else if (!strcmp(c, "speed") && jnum(j, "v", v)) speedPct = constrain((int)v, 20, 100);
+  else if (!strcmp(c, "act") && jstr(j, "a", a, sizeof a)) {
+    if (!strcmp(a, "f")) startDist(1.0); else if (!strcmp(a, "g")) startTurn(90); else if (!strcmp(a, "h")) startTurn(-90);
+    else if (!strcmp(a, "r")) { resetPose(); event("reset"); } else if (!strcmp(a, "c")) { calibrateGyro(); event("calib"); }
+  } else if (!strcmp(c, "algo") && jstr(j, "a", a, sizeof a)) {
+    algo = !strcmp(a, "vfh") ? VFH : !strcmp(a, "bug") ? BUG : APF; if (mode == AUTO) resetSegment();
+  } else if (!strcmp(c, "go")) {
+    const char* p = strstr(j, "\"pts\""); nwp = 0;
+    if (p) { p = strchr(p, '['); if (p) p++;
+      while (p && nwp < MAXWP) { const char* q = strchr(p, '['); if (!q) break; char* e; float x = strtof(q + 1, &e); const char* cm = strchr(e, ','); if (!cm) break; float y = strtof(cm + 1, &e); wpx[nwp] = x; wpy[nwp] = y; nwp++; p = strchr(e, ']'); if (p) p++; } }
+    float al = -1; if (jstr(j, "a", a, sizeof a)) algo = !strcmp(a, "vfh") ? VFH : !strcmp(a, "bug") ? BUG : APF; (void)al;
+    startAuto();
+  } else if (!strcmp(c, "set") && jstr(j, "k", a, sizeof a) && jnum(j, "v", v)) {
+    uint8_t b = v != 0;
+    if (!strcmp(a, "swapLR")) cfg.swapLR = b; else if (!strcmp(a, "invL")) cfg.invL = b; else if (!strcmp(a, "invR")) cfg.invR = b;
+    else if (!strcmp(a, "gyroRev")) cfg.gyroRev = b; else if (!strcmp(a, "guard")) cfg.guard = b;
+    else if (!strcmp(a, "wheelR")) cfg.wheelR = v; else if (!strcmp(a, "slots")) cfg.slots = max(1, (int)v);
+    else if (!strcmp(a, "pwmMin")) cfg.pwmMin = constrain((int)v, 0, 90); else if (!strcmp(a, "vReal")) cfg.vReal = max(0.05f, v);
+    stopAll(); saveAll(); event("saved");
+  } else if (!strcmp(c, "par") && jstr(j, "k", a, sizeof a) && jnum(j, "v", v)) {
+    if (!strcmp(a, "vmax")) par.vmax = v; else if (!strcmp(a, "katt")) par.katt = v; else if (!strcmp(a, "krep")) par.krep = v;
+    else if (!strcmp(a, "d0")) par.d0 = v; else if (!strcmp(a, "escape")) par.escape = v != 0; else if (!strcmp(a, "tau")) par.tau = v;
+    else if (!strcmp(a, "win")) par.win = v; else if (!strcmp(a, "smax")) par.smax = (int)v; else if (!strcmp(a, "safety")) par.safety = v;
+    else if (!strcmp(a, "dw")) par.dw = v; else if (!strcmp(a, "dhit")) par.dhit = v;
+    saveAll();
+  } else if (!strcmp(c, "wifi")) {
+    char s[40] = "", p[64] = ""; jstr(j, "s", s, sizeof s); jstr(j, "p", p, sizeof p);
+    staSsid = s; staPass = p; saveAll(); event("wifi"); delay(300); ESP.restart();
+  }
+}
+
+// ================== Телеметрия ==================
+bool mqttOk = false; bool apMode = false;
+int buildTel(char* b, int n) {
+  long l, r; readTicks(l, r);
+  const char* md = mode == AUTO ? "AUTO" : mode == DIST ? "DIST" : mode == TURN ? "TURN" : "MAN";
+  const char* al = algo == VFH ? "vfh" : algo == BUG ? "bug" : "apf";
+  float gx = nwp ? wpx[min(iwp, nwp - 1)] : 0, gy = nwp ? wpy[min(iwp, nwp - 1)] : 0;
+  int k = snprintf(b, n,
+    "{\"id\":\"%s\",\"t\":%lu,\"mode\":\"%s\",\"algo\":\"%s\",\"st\":\"%s\",\"x\":%.3f,\"y\":%.3f,\"th\":%.1f,\"v\":%.2f,\"w\":%.2f,"
+    "\"wp\":%d,\"nwp\":%d,\"gx\":%.2f,\"gy\":%.2f,\"s\":[%.3f,%.3f,%.3f,%.3f,%.3f],\"te\":[%lu,%lu,%lu,%lu,%lu],"
+    "\"tl\":%ld,\"tr\":%ld,\"dl\":%.3f,\"dr\":%.3f,\"vl\":%.2f,\"vr\":%.2f,\"gz\":%.1f,\"ax\":%.2f,\"ay\":%.2f,\"az\":%.2f,\"tc\":%.0f,"
+    "\"cl\":%d,\"cr\":%d,\"led\":\"%c\",\"f\":[%.2f,%.2f],\"ks\":%d,\"kt\":%d,\"bh\":%d,\"bl\":%d,"
+    "\"ev\":{\"n\":%u,\"k\":\"%s\",\"a\":%.2f},\"tst\":[%u,%.0f,%.3f,%.3f,%.1f],\"spd\":%d,"
+    "\"cfg\":{\"swapLR\":%d,\"invL\":%d,\"invR\":%d,\"gyroRev\":%d,\"guard\":%d,\"wheelR\":%.4f,\"slots\":%d,\"pwmMin\":%d,\"vReal\":%.2f},"
+    "\"par\":{\"vmax\":%.2f,\"katt\":%.2f,\"krep\":%.2f,\"d0\":%.2f,\"escape\":%d,\"tau\":%.1f,\"win\":%.1f,\"smax\":%d,\"safety\":%.2f,\"dw\":%.2f,\"dhit\":%.2f},"
+    "\"imu\":%d,\"net\":\"%s\",\"ip\":\"%s\",\"mq\":%d,\"rs\":%d}",
+    robotId.c_str(), (unsigned long)millis(), md, al, algo == BUG && mode == AUTO ? bugSt : "", px, py, yawDeg, vLin, wAng,
+    iwp, nwp, gx, gy, sonarD[0], sonarD[1], sonarD[2], sonarD[3], sonarD[4],
+    (unsigned long)sonarT[0], (unsigned long)sonarT[1], (unsigned long)sonarT[2], (unsigned long)sonarT[3], (unsigned long)sonarT[4],
+    l, r, l * mPerTick(), r * mPerTick(), vL, vR, gz, ax, ay, az, tempC,
+    cmdL, cmdR, ledCode, Fx, Fy, algo == VFH && mode == AUTO ? ksOut : -1, algo == VFH && mode == AUTO ? ktOut : -1, bug.hits, bug.leaves,
+    evN, evK.c_str(), evA, tstN, tst[0], tst[1], tst[2], tst[3], speedPct,
+    cfg.swapLR, cfg.invL, cfg.invR, cfg.gyroRev, cfg.guard, cfg.wheelR, cfg.slots, cfg.pwmMin, cfg.vReal,
+    par.vmax, par.katt, par.krep, par.d0, par.escape, par.tau, par.win, par.smax, par.safety, par.dw, par.dhit,
+    imuOk, apMode ? "ap" : "sta", (apMode ? WiFi.softAPIP() : WiFi.localIP()).toString().c_str(), mqttOk, apMode ? 0 : (int)WiFi.RSSI());
+  return k;
+}
+
+// ================== MQTT ==================
+WiFiClient net; PubSubClient mqtt(net);
+String tCmd, tTel, tSt;
+uint32_t mqttTry = 0, telMs = 0;
+void onMqtt(char* topic, byte* payload, unsigned int len) {
+  static char buf[700]; len = min(len, (unsigned int)sizeof buf - 1); memcpy(buf, payload, len); buf[len] = 0; handleCmd(buf);
+}
+void mqttStep() {
+  if (apMode) { mqttOk = false; return; }
+  if (!mqtt.connected()) {
+    mqttOk = false;
+    if (millis() - mqttTry > 3000 && WiFi.status() == WL_CONNECTED) {
+      mqttTry = millis();
+      String cid = robotId + "-" + String((uint32_t)esp_random(), HEX);
+      if (mqtt.connect(cid.c_str(), tSt.c_str(), 0, true, "off")) { mqtt.subscribe(tCmd.c_str()); mqtt.publish(tSt.c_str(), "on", true); Serial.println("MQTT қосылды"); }
+    }
+  } else { mqttOk = true; mqtt.loop(); }
+}
+
+// ================== Serial (Web Serial) ==================
+char sbuf[700]; int slen = 0; uint32_t serialLinkMs = 0;
+void serialStep() {
+  while (Serial.available()) {
+    char ch = Serial.read();
+    if (ch == '\n' || ch == '\r') { if (slen) { sbuf[slen] = 0; if (sbuf[0] == '{') { serialLinkMs = millis(); handleCmd(sbuf); } slen = 0; } }
+    else if (slen < (int)sizeof sbuf - 1) sbuf[slen++] = ch;
+  }
+}
+
+// ================== Жергілікті веб-бет ==================
+WebServer server(80);
+const char PAGE[] PROGMEM = R"rawliteral(<!DOCTYPE html>
+<html lang="kk"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ROBOT-V15</title>
+<style>
+:root{--bg:#111315;--pan:#1a1d20;--line:#2d3136;--ink:#eceef1;--mut:#9ca3ae;--sig:#ff6a13}
+*{box-sizing:border-box;min-width:0}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,sans-serif}
+header{background:var(--sig);color:#1a1206;padding:12px 16px;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;align-items:center}
+main{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px;padding:12px;max-width:1200px;margin:0 auto}
+.p{background:var(--pan);border:1px solid var(--line);border-radius:12px;padding:12px}h3{margin:0 0 10px;font-size:16px}
+button,select,input{font:600 15px system-ui,sans-serif;min-height:44px;border-radius:9px;border:1px solid var(--line);background:#22262b;color:var(--ink);padding:0 12px}
+button{cursor:pointer}button:active{background:var(--sig);color:#1a1206}.go{background:var(--sig);color:#1a1206;border-color:var(--sig)}.st{background:#e5484d;border-color:#e5484d;color:#fff}
+.row{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}.row>*{flex:1 1 auto}
+.pad{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;max-width:280px;margin:0 auto}.pad button{min-height:60px;font-size:20px}
+.k{display:flex;justify-content:space-between;border-bottom:1px solid var(--line);padding:5px 0;font-size:15px}.k b{font-variant-numeric:tabular-nums}
+.led{display:inline-block;width:18px;height:18px;border-radius:50%;background:#333;vertical-align:-3px;border:2px solid #fff}
+label.c{display:flex;gap:8px;align-items:center;margin:6px 0}label.c input{width:20px;min-height:20px}
+.m{color:var(--mut);font-size:14px}
+</style></head><body>
+<header><b>ROBOT-V15 · ID <span id="id">…</span></b><span><span class="led" id="led"></span> <span id="mode">…</span></span></header>
+<main>
+<section class="p"><h3>Қолмен басқару</h3>
+<div class="pad"><span></span><button data-d="1,1">&#8593;</button><span></span><button data-d="-1,1">&#8630;</button><button class="st" id="stop">&#9632;</button><button data-d="1,-1">&#8631;</button><span></span><button data-d="-1,-1">&#8595;</button><span></span></div>
+<div class="row"><label class="m">Жылдамдық <b id="spv">50</b> %</label><input type="range" id="spd" min="20" max="100" step="5" value="50"></div>
+<div class="row"><button data-a="f">1 м алға</button><button data-a="g">90° солға</button><button data-a="h">90° оңға</button></div>
+<div class="row"><button data-a="r">Нөлдеу</button><button data-a="c">Калибрлеу</button></div>
+<p class="m" id="tst"></p></section>
+<section class="p"><h3>Автоматты режим</h3>
+<div class="row"><select id="alg"><option value="apf">APF (көк)</option><option value="vfh">VFH (жасыл)</option><option value="bug">Bug2 (сары)</option></select></div>
+<div class="row"><input id="gx" type="number" step="0.1" value="2" aria-label="x"><input id="gy" type="number" step="0.1" value="0" aria-label="y"></div>
+<p class="m">Мақсат x, y (м). Робот қазір тұрған жер — (0; 0), алды — x осі.</p>
+<div class="row"><button class="go" id="go">Мақсатқа бару</button><button class="st" id="stop2">Тоқтату</button></div>
+<p class="m" id="ev"></p>
+<p class="m">Толық басқару (маршрут, карта, параметрлер): ernatkonirat-blip.github.io/robot-avoid-sim/#live</p></section>
+<section class="p"><h3>Датчиктер</h3><div id="sens"></div></section>
+<section class="p"><h3>Баптау</h3>
+<label class="c"><input type="checkbox" data-k="swapLR">Сол мен оң моторды ауыстыру</label>
+<label class="c"><input type="checkbox" data-k="invL">Сол жақты кері айналдыру</label>
+<label class="c"><input type="checkbox" data-k="invR">Оң жақты кері айналдыру</label>
+<label class="c"><input type="checkbox" data-k="gyroRev">Гироскоп бағытын ауыстыру</label>
+<label class="c"><input type="checkbox" data-k="guard">Алдыңғы кедергіде тоқтау</label>
+<h3 style="margin-top:12px">Үй Wi-Fi / хотспот (сайттан Wi-Fi арқылы басқару үшін)</h3>
+<div class="row"><input id="ws" placeholder="Wi-Fi аты"><input id="wp" placeholder="Құпиясөз" type="password"></div>
+<div class="row"><button id="wsave">Сақтап, қайта қосу</button></div><p class="m" id="net"></p></section>
+</main>
+<script>
+{
+const $=id=>document.getElementById(id),f=(v,d=2)=>Number(v).toFixed(d).replace('.',',');
+const cmd=o=>fetch('/cmd',{method:'POST',body:JSON.stringify(o)}).catch(()=>{});
+let held=null;
+document.querySelectorAll('[data-d]').forEach(b=>{const [l,r]=b.dataset.d.split(',').map(Number);
+ const go=e=>{e.preventDefault();held=setInterval(()=>{const s=+$('spd').value;cmd({c:'drive',l:l*s,r:r*s});},100);const s=+$('spd').value;cmd({c:'drive',l:l*s,r:r*s});};
+ const end=()=>{clearInterval(held);held=null;cmd({c:'stop'});};
+ b.addEventListener('pointerdown',go);b.addEventListener('pointerup',end);b.addEventListener('pointerleave',()=>{if(held)end();});});
+$('stop').onclick=$('stop2').onclick=()=>cmd({c:'stop'});
+$('spd').oninput=e=>{$('spv').textContent=e.target.value;cmd({c:'speed',v:+e.target.value});};
+document.querySelectorAll('[data-a]').forEach(b=>b.onclick=()=>cmd({c:'act',a:b.dataset.a}));
+$('go').onclick=()=>cmd({c:'go',a:$('alg').value,pts:[[+$('gx').value,+$('gy').value]]});
+$('alg').onchange=e=>cmd({c:'algo',a:e.target.value});
+document.querySelectorAll('[data-k]').forEach(c=>c.onchange=()=>cmd({c:'set',k:c.dataset.k,v:c.checked?1:0}));
+$('wsave').onclick=()=>cmd({c:'wifi',s:$('ws').value,p:$('wp').value});
+const LED={o:'#333',b:'#3b82f6',g:'#22c55e',y:'#facc15',r:'#ef4444',w:'#fff',c:'#22d3ee',m:'#d946ef'};
+const SN=['Оң −90°','Оң-алдыңғы −45°','Алдыңғы 0°','Сол-алдыңғы +45°','Сол +90°'];
+const EV={start:'Маршрут басталды',wp:'Нүктеге жетті №',done:'Мақсатқа жетті, уақыт с: ',stuck:'Тұрып қалды',timeout:'Уақыт бітті',lm:'APF: жергілікті минимум',esc:'APF: қашу режимі',esc_end:'APF: қашу аяқталды',hit:'Bug2: кедергі H',leave:'Bug2: m-сызыққа шықты L',lost:'Bug2: кедергі жоғалды',retH:'Bug2: H нүктесіне оралды',nopath:'Bug2: жол жоқ',guard:'Алдында кедергі: тоқтадым',stopped:'Тоқтатылды',saved:'Баптау сақталды',reset:'Нөлденді',calib:'Калибрленді',wifi:'Wi-Fi сақталды, қайта қосылуда'};
+async function poll(){try{const d=await (await fetch('/data',{cache:'no-store'})).json();
+ $('id').textContent=d.id;$('led').style.background=LED[d.led]||'#333';$('mode').textContent=d.mode+' · '+d.algo.toUpperCase()+(d.st?' · '+d.st:'');
+ $('sens').innerHTML=d.s.map((v,i)=>`<div class="k"><span>${SN[i]}</span><b>${v<0?'> 4 м':f(v)+' м'}</b></div>`).join('')+
+  `<div class="k"><span>Энкодер сол / оң</span><b>${d.tl} / ${d.tr}</b></div><div class="k"><span>x, y</span><b>${f(d.x)}; ${f(d.y)} м</b></div><div class="k"><span>θ, ω</span><b>${f(d.th,1)}°, ${f(d.gz,1)} °/с</b></div><div class="k"><span>Мотор сол / оң</span><b>${d.cl} / ${d.cr} %</b></div>`;
+ $('ev').textContent=d.ev.n?(EV[d.ev.k]||d.ev.k)+(['wp','hit','leave','done'].includes(d.ev.k)?f(d.ev.a,d.ev.k==='done'?1:0):''):'';
+ const t=d.tst;$('tst').textContent=t[0]===0?'':t[1]==1?`1 м: сол ${f(t[2],3)} м, оң ${f(t[3],3)} м, ауытқу ${f(t[4],1)}°`:`Бұрылыс: ${f(t[2],1)}° (мақсат ${f(t[3],0)}°, қате ${f(t[4],1)}°)`;
+ document.querySelectorAll('[data-k]').forEach(c=>{if(document.activeElement!==c)c.checked=!!d.cfg[c.dataset.k];});
+ $('net').textContent=(d.net==='ap'?'Өз желісі (интернетсіз): ':'Үй желісі: ')+d.ip+(d.mq?' · MQTT қосулы, сайттан басқаруға болады':' · MQTT қосылмаған');
+}catch(e){$('mode').textContent='байланыс жоқ';}setTimeout(poll,250);}
+poll();
+}
+</script></body></html>)rawliteral";
+
+char telBuf[1500];
+void setupWeb() {
+  server.on("/", []() { server.send_P(200, "text/html; charset=utf-8", PAGE); });
+  server.on("/data", []() { buildTel(telBuf, sizeof telBuf); server.send(200, "application/json", telBuf); });
+  server.on("/cmd", HTTP_POST, []() { String b = server.arg("plain"); server.send(200, "text/plain", "ok"); handleCmd(b.c_str()); });
+  server.onNotFound([]() { server.send(404, "text/plain", "not found"); });
+  server.begin();
+}
+
+// ================== Wi-Fi ==================
+void setupWifi() {
+  apMode = true;
+  if (staSsid.length()) {
+    WiFi.mode(WIFI_STA); WiFi.begin(staSsid.c_str(), staPass.c_str());
+    Serial.printf("Wi-Fi: %s қосылуда", staSsid.c_str());
+    uint32_t t0 = millis(); while (WiFi.status() != WL_CONNECTED && millis() - t0 < 12000) { delay(300); Serial.print("."); }
+    Serial.println();
+    if (WiFi.status() == WL_CONNECTED) { apMode = false; Serial.printf("Қосылды: http://%s\n", WiFi.localIP().toString().c_str()); }
+  }
+  if (apMode) { WiFi.mode(WIFI_AP); WiFi.softAP(AP_SSID, AP_PASS); Serial.printf("Өз желісі %s / %s → http://%s\n", AP_SSID, AP_PASS, WiFi.softAPIP().toString().c_str()); }
+  WiFi.setSleep(false);
+  MDNS.begin("robot15");
+}
+
+// ================== LED логикасы ==================
+uint32_t doneMs = 0;
+void ledStep() {
+  char c = 'o';
+  if (mode == AUTO) c = frontMin() < 0.25 ? 'r' : (algo == APF ? 'b' : algo == VFH ? 'g' : 'y');
+  else if (mode == DIST || mode == TURN) c = 'w';
+  else if (millis() - guardMs < 600) c = 'r';
+  else if (evK == "done" && millis() - doneMs < 3000) c = ((millis() / 250) % 2) ? (algo == APF ? 'b' : algo == VFH ? 'g' : 'y') : 'o';
+  if (c != ledCode) ledSet(c);
+}
+
+// ================== setup / loop ==================
+void setup() {
+  Serial.begin(115200); delay(300);
+  loadAll();
+  uint8_t mac[6]; WiFi.macAddress(mac);
+  char id[16]; snprintf(id, sizeof id, "V15-%02X%02X%02X", mac[3], mac[4], mac[5]); robotId = id;
+  tCmd = "atu-v15/" + robotId + "/cmd"; tTel = "atu-v15/" + robotId + "/tel"; tSt = "atu-v15/" + robotId + "/st";
+  Serial.printf("\nСӨЖ №3, 15-нұсқа. Робот ID: %s\n", robotId.c_str());
+
+  pinMode(IN1, OUTPUT); pinMode(IN2, OUTPUT); pinMode(IN3, OUTPUT); pinMode(IN4, OUTPUT);
+  pinMode(LED_R, OUTPUT); pinMode(LED_G, OUTPUT); pinMode(LED_B, OUTPUT);
+  pwmInit(); stopAll(); ledSet('w');
+  pinMode(ENC_L, INPUT_PULLUP); pinMode(ENC_R, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(ENC_L), isrL, RISING);
+  attachInterrupt(digitalPinToInterrupt(ENC_R), isrR, RISING);
+  sonarInit();
+  imuOk = mpuInit();
+  if (imuOk) { Serial.println("MPU-6050: калибрлеу 2 с, қозғалтпа"); calibrateGyro(); } else Serial.println("ҚАТЕ: MPU-6050 табылмады");
+  setupWifi(); setupWeb();
+  mqtt.setServer(MQTT_HOST, MQTT_PORT); mqtt.setCallback(onMqtt); mqtt.setBufferSize(1600);
+  ledSet('o'); lastSpd = millis();
+}
+
+void loop() {
+  server.handleClient();
+  serialStep();
+  mqttStep();
+  updateImu();
+  updateOdometry();
+  sonarStep();
+  if (millis() - ctrlMs >= 50) {                                    // басқару циклі 20 Гц
+    ctrlMs = millis();
+    if (mode == AUTO) autoStep();
+    else if (mode == DIST || mode == TURN) testStep();
+    else {
+      if ((cmdL || cmdR) && millis() - lastCmdMs > LINK_TIMEOUT) stopAll();
+      if (cfg.guard && cmdL > 0 && cmdR > 0 && frontMin() < 0.20) { stopAll(); if (millis() - guardMs > 1000) event("guard"); guardMs = millis(); }
+    }
+  }
+  if (evK == "done") { if (doneMs == 0) doneMs = millis(); } else doneMs = 0;
+  ledStep();
+  if (millis() - telMs >= 200) {                                    // телеметрия 5 Гц
+    telMs = millis();
+    if (mqttOk || millis() - serialLinkMs < 10000) {
+      int n = buildTel(telBuf, sizeof telBuf);
+      if (mqttOk) mqtt.publish(tTel.c_str(), (const uint8_t*)telBuf, n, false);
+      if (millis() - serialLinkMs < 10000) { Serial.print('@'); Serial.println(telBuf); }
+    }
+  }
+  delay(1);
+}

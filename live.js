@@ -1,0 +1,329 @@
+/* Нақты роботты басқару: MQTT (wss) немесе Web Serial арқылы. Протокол — JSON жолдары (robot_v15.ino) */
+{
+const $ = id => document.getElementById(id);
+const L = () => (document.documentElement.lang === 'ru' ? 'ru' : 'kk');
+const D = () => I18N[L()];
+const fmt = (v, d = 2) => (isFinite(v) ? Number(v) : 0).toFixed(d).replace('.', ',');
+const fill = (s, a = {}) => String(s).replace(/\{(\w+)\}/g, (_, k) => { const v = a[k]; return typeof v === 'number' ? (Number.isInteger(v) ? String(v) : fmt(v, Math.abs(v) >= 100 ? 0 : k === 'c' ? 1 : 2)) : (v ?? ''); });
+const t = (k, a) => fill(D()[k] ?? k, a);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+const SA = [-90, -45, 0, 45, 90];
+const ALGC = { apf: '--apf', vfh: '--vfh', bug: '--bug' };
+const LEDC = { o: '#3a3d42', b: '#3b82f6', g: '#22c55e', y: '#facc15', r: '#ef4444', w: '#ffffff', c: '#22d3ee', m: '#d946ef' };
+const PAR = {
+  apf: [['katt', 0.3, 2, 0.05], ['krep', 0.03, 0.6, 0.01], ['d0', 0.2, 1.0, 0.05], ['escape']],
+  vfh: [['tau', 1, 8, 0.1], ['win', 0.8, 2.5, 0.1], ['smax', 6, 24, 1], ['safety', 0, 0.2, 0.01]],
+  bug: [['dw', 0.18, 0.45, 0.01], ['dhit', 0.25, 0.7, 0.01]]
+};
+
+const S = { tr: 'mqtt', conn: false, robot: false, tel: null, lastTel: 0, algo: 'apf', pick: 'goal', wps: [], trail: [], pts: [], evN: -1, tstN: -1, log: [], view: { cx: 1, cy: 0, half: 3 }, autoFit: true, spd: 50 };
+try { const id = localStorage.getItem('v15rid'); if (id) $('lvId').value = id; const b = localStorage.getItem('v15broker'); if (b) $('lvBroker').value = b; } catch (e) {}
+
+/* ===== транспорт ===== */
+let mq = null, port = null, reader = null, writer = null, pingT = null;
+function send(o) {
+  const s = JSON.stringify(o);
+  if (S.tr === 'mqtt' && mq && mq.connected) mq.publish(topic('cmd'), s);
+  else if (S.tr === 'usb' && writer) writer.write(new TextEncoder().encode(s + '\n')).catch(() => {});
+}
+const rid = () => $('lvId').value.trim().toUpperCase();
+const topic = k => `atu-v15/${rid()}/${k}`;
+function loadMqtt() {
+  return new Promise((ok, bad) => {
+    if (window.mqtt) return ok();
+    const sc = document.createElement('script'); sc.src = 'https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js';
+    sc.onload = () => ok(); sc.onerror = () => bad(new Error('mqtt.js')); document.head.appendChild(sc);
+  });
+}
+async function connect() {
+  if (S.conn) return disconnect();
+  if (S.tr === 'mqtt') {
+    if (!/^V15-[0-9A-F]{6}$/.test(rid())) { status('lv_st_need', 'bad'); return; }
+    try { localStorage.setItem('v15rid', rid()); localStorage.setItem('v15broker', $('lvBroker').value); } catch (e) {}
+    status('lv_st_wait', 'wait');
+    try { await loadMqtt(); } catch (e) { status('lv_st_err', 'bad'); return; }
+    mq = window.mqtt.connect($('lvBroker').value, { clientId: 'web-' + Math.random().toString(16).slice(2, 10), clean: true, connectTimeout: 8000, reconnectPeriod: 3000 });
+    mq.on('connect', () => { S.conn = true; mq.subscribe([topic('tel'), topic('st')]); status('lv_st_nor', 'wait'); connBtn(); });
+    mq.on('message', (tp, msg) => {
+      const s = msg.toString();
+      if (tp.endsWith('/st')) { if (s === 'off') { S.robot = false; status('lv_st_nor', 'wait'); } return; }
+      try { onTel(JSON.parse(s)); } catch (e) {}
+    });
+    mq.on('error', () => status('lv_st_err', 'bad'));
+    mq.on('close', () => { if (S.conn) status('lv_st_wait', 'wait'); });
+  } else {
+    if (!('serial' in navigator)) { status('lv_usb_no', 'bad'); return; }
+    try {
+      port = await navigator.serial.requestPort();
+      await port.open({ baudRate: 115200 });
+      try { await port.setSignals({ dataTerminalReady: false, requestToSend: false }); } catch (e) {}
+      writer = port.writable.getWriter(); S.conn = true; status('lv_st_wait', 'wait'); connBtn();
+      pingT = setInterval(() => send({ c: 'ping' }), 2000); send({ c: 'ping' });
+      readLoop();
+    } catch (e) { status('lv_st_err', 'bad'); }
+  }
+}
+async function readLoop() {
+  const dec = new TextDecoder(); let buf = '';
+  try {
+    reader = port.readable.getReader();
+    while (true) {
+      const { value, done } = await reader.read(); if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i; while ((i = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+        if (line[0] === '@') { try { onTel(JSON.parse(line.slice(1))); } catch (e) {} }
+      }
+      if (buf.length > 8000) buf = '';
+    }
+  } catch (e) {}
+  if (S.conn) disconnect();
+}
+async function disconnect() {
+  S.conn = false; S.robot = false; clearInterval(pingT);
+  if (mq) { try { mq.end(true); } catch (e) {} mq = null; }
+  if (reader) { try { await reader.cancel(); reader.releaseLock(); } catch (e) {} reader = null; }
+  if (writer) { try { writer.releaseLock(); } catch (e) {} writer = null; }
+  if (port) { try { await port.close(); } catch (e) {} port = null; }
+  status('lv_st_off', ''); connBtn(); addLog('disc');
+}
+let stKey = 'lv_st_off', stCls = '', stArg = {};
+function status(k, cls, a = {}) { stKey = k; stCls = cls; stArg = a; const el = $('lvSt'); el.textContent = t(k, a); el.style.borderColor = cls === 'ok' ? 'var(--ok)' : cls === 'bad' ? 'var(--bad)' : cls === 'wait' ? 'var(--sig)' : 'var(--line)'; }
+function connBtn() { $('lvConnT').textContent = S.conn ? t('lv_disconnect') : t('lv_connect'); $('lvConn').className = S.conn ? '' : 'go'; }
+$('lvConn').addEventListener('click', connect);
+$('lvTr').addEventListener('click', e => {
+  const b = e.target.closest('button'); if (!b || S.conn) return;
+  for (const x of $('lvTr').children) x.setAttribute('aria-pressed', x === b);
+  S.tr = b.dataset.tr; $('lvMq').hidden = S.tr !== 'mqtt'; $('lvUsbH').hidden = S.tr !== 'usb';
+});
+setInterval(() => { if (S.robot && performance.now() - S.lastTel > 3000) { S.robot = false; status('lv_st_nor', 'wait'); addLog('disc'); } }, 1000);
+
+/* ===== телеметрия ===== */
+function onTel(d) {
+  if (!S.robot) { S.robot = true; addLog('conn'); }
+  S.lastTel = performance.now(); S.tel = d;
+  status('lv_st_on', 'ok', { id: d.id });
+  if (S.tr === 'usb' && d.id && !$('lvId').value) $('lvId').value = d.id;
+  const last = S.trail[S.trail.length - 1];
+  if (!last || Math.hypot(last[0] - d.x, last[1] - d.y) > 0.01) { S.trail.push([d.x, d.y]); if (S.trail.length > 5000) S.trail.shift(); }
+  d.s.forEach((v, i) => {
+    if (v > 0 && v < 2.5) {
+      const a = (d.th + SA[i]) * Math.PI / 180, x = d.x + Math.cos(a) * (0.11 + v), y = d.y + Math.sin(a) * (0.11 + v);
+      const q = S.pts[S.pts.length - 1]; if (!q || Math.hypot(q[0] - x, q[1] - y) > 0.03) { S.pts.push([x, y]); if (S.pts.length > 6000) S.pts.shift(); }
+    }
+  });
+  if (d.ev && d.ev.n !== S.evN) { if (S.evN >= 0 && d.ev.n > 0) addLog(d.ev.k, d.ev.a); S.evN = d.ev.n; }
+  if (d.tst && d.tst[0] !== S.tstN) { S.tstN = d.tst[0]; showTst(); }
+  if (d.mode === 'AUTO' && d.algo !== S.algo) { S.algo = d.algo; buildPar(); }
+  syncCfg(d); render(); $('lvEmpty').hidden = true;
+}
+function showTst() {
+  const d = S.tel; if (!d || !d.tst || !d.tst[0]) { $('lvTst').textContent = ''; return; }
+  const [, k, a, b, c] = d.tst;
+  $('lvTst').textContent = k === 1 ? t('lv_tst1', { a, b, c }) : t('lv_tst2', { a, b, c });
+}
+function addLog(k, a) {
+  const tm = new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  S.log.unshift({ tm, k, a }); if (S.log.length > 40) S.log.pop(); drawLog();
+}
+function drawLog() {
+  const E = D().lv_ev;
+  $('lvLog').innerHTML = S.log.map(e => {
+    const cls = ['done', 'wp', 'leave', 'esc_end', 'conn', 'saved'].includes(e.k) ? 'ok' : ['stuck', 'timeout', 'nopath', 'guard', 'disc'].includes(e.k) ? 'err' : ['lm', 'lost', 'retH', 'esc'].includes(e.k) ? 'warn' : '';
+    return `<li><time style="width:auto">${e.tm}</time><span class="${cls}">${esc(fill(E[e.k] || e.k, { a: e.a }))}</span></li>`;
+  }).join('');
+}
+function syncCfg(d) {
+  for (const c of document.querySelectorAll('[data-cfg]')) if (document.activeElement !== c) c.checked = !!d.cfg[c.dataset.cfg];
+  for (const c of document.querySelectorAll('[data-num]')) if (document.activeElement !== c) c.value = d.cfg[c.dataset.num];
+  if (d.par) for (const [k] of PAR[S.algo]) { const el = $('lp_' + k), o = $('lpo_' + k); if (el && document.activeElement !== el) { if (el.type === 'checkbox') el.checked = !!d.par[k]; else { el.value = d.par[k]; if (o) o.textContent = d.par[k]; } } }
+  const vm = $('lp_vmax'); if (vm && d.par && document.activeElement !== vm) { vm.value = d.par.vmax; $('lpo_vmax').textContent = d.par.vmax; }
+}
+
+/* ===== мониторинг ===== */
+const sc = d => d < 0 ? 'var(--mut)' : d < 0.35 ? 'var(--bad)' : d < 0.8 ? 'var(--sig)' : 'var(--ink)';
+function buildSens() {
+  const N = D().s_dir;
+  $('lvSens').innerHTML = [4, 3, 2, 1, 0].map(i => `<div class="lsrow"><span>${N[i]} <small style="color:var(--mut)">${SA[i] > 0 ? '+' : SA[i] < 0 ? '−' : ''}${Math.abs(SA[i])}°</small></span><b class="v" id="lsd${i}">–</b><span class="v" id="lst${i}" style="color:var(--mut)">–</span><span class="meter"><i id="lsm${i}"></i></span></div>`).join('');
+}
+function mon() {
+  const d = S.tel; if (!d) return;
+  const led = $('lvLed'), c = LEDC[d.led] || LEDC.o;
+  led.style.background = c; led.style.boxShadow = d.led !== 'o' ? `0 0 16px ${c}` : 'none';
+  $('lvLedT').textContent = D().lv_led[d.led] || d.led;
+  $('lvMode').textContent = (D().lv_mode[d.mode] || d.mode) + ' · ' + d.algo.toUpperCase() + (d.st ? ' · ' + d.st : '');
+  $('lvPos').textContent = fmt(d.x) + '; ' + fmt(d.y);
+  $('lvTh').textContent = fmt(d.th, 1) + '°';
+  $('lvV').textContent = fmt(d.v) + ' м/с'; $('lvW').textContent = fmt(d.w) + ' рад/с';
+  $('lvWp2').textContent = d.nwp ? `${Math.min(d.wp + 1, d.nwp)} / ${d.nwp}` : '–';
+  $('lvDg').textContent = d.nwp && d.mode === 'AUTO' ? fmt(Math.hypot(d.gx - d.x, d.gy - d.y)) + ' м' : '–';
+  $('lvEnc').textContent = d.tl + ' / ' + d.tr; $('lvMot').textContent = d.cl + ' / ' + d.cr;
+  d.s.forEach((v, i) => {
+    $('lsd' + i).textContent = v < 0 ? '> 4 м' : fmt(v) + ' м';
+    $('lst' + i).textContent = d.te[i] ? d.te[i].toLocaleString('ru-RU') + ' мкс' : '–';
+    const m = $('lsm' + i); m.style.width = (v < 0 ? 100 : Math.min(v, 4) / 4 * 100) + '%'; m.style.background = sc(v);
+  });
+  for (const b of document.querySelectorAll('[data-lalgo]')) b.setAttribute('aria-pressed', b.dataset.lalgo === (d.mode === 'AUTO' ? d.algo : S.algo));
+}
+
+/* ===== карта ===== */
+const cv = $('lvCv'), g = cv.getContext('2d');
+let VS = 1, VX = 0, VY = 0, W = 0, H = 0;
+const col = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim() || '#888';
+function rgb(n) { const el = document.createElement('i'); el.style.color = `var(${n})`; document.body.appendChild(el); const c = getComputedStyle(el).color; el.remove(); return c; }
+let C = {};
+function readCol() { for (const k of ['--floor', '--grid', '--ink', '--mut', '--sig', '--apf', '--vfh', '--bug', '--bad', '--ok', '--obs', '--pan', '--line']) C[k] = rgb(k); }
+const sx = x => VX + x * VS, sy = y => VY - y * VS;
+function fitView() {
+  const all = S.trail.concat(S.wps, S.pts.slice(-1500)); if (S.tel) all.push([S.tel.x, S.tel.y]);
+  let x0 = -0.5, x1 = 2.5, y0 = -1.5, y1 = 1.5;
+  for (const [x, y] of all) { x0 = Math.min(x0, x - 0.4); x1 = Math.max(x1, x + 0.4); y0 = Math.min(y0, y - 0.4); y1 = Math.max(y1, y + 0.4); }
+  S.view.cx = (x0 + x1) / 2; S.view.cy = (y0 + y1) / 2; S.view.half = Math.max((x1 - x0) / 2 * (H / W || 0.75), (y1 - y0) / 2, 1);
+}
+function render() {
+  const r = cv.getBoundingClientRect(), dpr = devicePixelRatio || 1; W = r.width; H = r.height;
+  if (cv.width !== Math.round(W * dpr)) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); }
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  if (S.autoFit) fitView();
+  VS = H / 2 / S.view.half; VX = W / 2 - S.view.cx * VS; VY = H / 2 + S.view.cy * VS;
+  g.fillStyle = C['--floor']; g.fillRect(0, 0, W, H);
+  const step = VS > 120 ? 0.25 : VS > 50 ? 0.5 : 1;
+  const xa = Math.floor((0 - VX) / VS / step) * step, xb = (W - VX) / VS, ya = Math.floor((VY - H) / VS / step) * step, yb = VY / VS;
+  g.lineWidth = 1;
+  for (let x = xa; x <= xb; x += step) { g.strokeStyle = Math.abs(x % 1) < 1e-6 ? C['--line'] : C['--grid']; g.beginPath(); g.moveTo(sx(x), 0); g.lineTo(sx(x), H); g.stroke(); }
+  for (let y = ya; y <= yb; y += step) { g.strokeStyle = Math.abs(y % 1) < 1e-6 ? C['--line'] : C['--grid']; g.beginPath(); g.moveTo(0, sy(y)); g.lineTo(W, sy(y)); g.stroke(); }
+  g.strokeStyle = C['--mut']; g.lineWidth = 1.5; g.beginPath(); g.moveTo(sx(0), sy(0)); g.lineTo(sx(0.5), sy(0)); g.moveTo(sx(0), sy(0)); g.lineTo(sx(0), sy(0.5)); g.stroke();
+  g.fillStyle = C['--mut']; g.font = '13px Archivo, system-ui, sans-serif'; g.fillText('x', sx(0.55), sy(0) + 4); g.fillText('y', sx(0) - 4, sy(0.58));
+  g.fillText(fill(L() === 'ru' ? 'сетка: {s} м' : 'тор: {s} м', { s: step }), 8, H - 8);
+  // сонар нүктелері — робот құрған карта
+  g.fillStyle = C['--apf'];
+  for (const [x, y] of S.pts) g.fillRect(sx(x) - 1.5, sy(y) - 1.5, 3, 3);
+  // маршрут
+  const d = S.tel, ac = C[ALGC[d && d.mode === 'AUTO' ? d.algo : S.algo]];
+  if (S.wps.length) {
+    g.strokeStyle = C['--sig']; g.lineWidth = 2; g.setLineDash([7, 5]); g.beginPath();
+    g.moveTo(sx(d ? d.x : 0), sy(d ? d.y : 0)); for (const [x, y] of S.wps) g.lineTo(sx(x), sy(y)); g.stroke(); g.setLineDash([]);
+    S.wps.forEach(([x, y], i) => {
+      const cur = d && d.mode === 'AUTO' && i === d.wp;
+      g.fillStyle = cur ? C['--sig'] : C['--pan']; g.strokeStyle = C['--sig']; g.lineWidth = 2.5;
+      g.beginPath(); g.arc(sx(x), sy(y), 11, 0, 7); g.fill(); g.stroke();
+      g.fillStyle = cur ? '#1a1206' : C['--ink']; g.font = '700 12px Archivo, system-ui, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
+      g.fillText(String(i + 1), sx(x), sy(y) + .5); g.textAlign = 'left'; g.textBaseline = 'alphabetic';
+    });
+  }
+  // із
+  if (S.trail.length > 1) { g.strokeStyle = ac; g.lineWidth = 3; g.lineJoin = 'round'; g.beginPath(); S.trail.forEach(([x, y], i) => i ? g.lineTo(sx(x), sy(y)) : g.moveTo(sx(x), sy(y))); g.stroke(); }
+  if (!d) return;
+  // сонар конустары
+  const th = d.th * Math.PI / 180;
+  d.s.forEach((v, i) => {
+    const a = th + SA[i] * Math.PI / 180, ox = d.x + 0.11 * Math.cos(a), oy = d.y + 0.11 * Math.sin(a), rr = (v < 0 ? 1.2 : Math.min(v, 4)) * VS, cone = 15 * Math.PI / 180;
+    const c = v < 0 ? C['--mut'] : v < 0.35 ? C['--bad'] : v < 0.8 ? C['--sig'] : C['--ink'];
+    g.globalAlpha = v < 0 ? 0.06 : 0.16; g.fillStyle = c; g.beginPath(); g.moveTo(sx(ox), sy(oy)); g.arc(sx(ox), sy(oy), rr, -a - cone, -a + cone); g.closePath(); g.fill();
+    g.globalAlpha = 1; if (v >= 0) { g.strokeStyle = c; g.lineWidth = 2.5; g.beginPath(); g.arc(sx(ox), sy(oy), rr, -a - cone, -a + cone); g.stroke(); }
+  });
+  // алгоритм күйі
+  if (d.mode === 'AUTO' && d.algo === 'apf' && d.f) { const k = 0.4 * VS, L2 = Math.hypot(d.f[0], d.f[1]) || 1; arrow(sx(d.x), sy(d.y), d.f[0] / L2 * k, -d.f[1] / L2 * k, C['--ink']); }
+  if (d.mode === 'AUTO' && d.algo === 'vfh' && d.ks >= 0) { const a = d.ks * Math.PI / 180; arrow(sx(d.x), sy(d.y), Math.cos(a) * 0.5 * VS, -Math.sin(a) * 0.5 * VS, C['--ink']); }
+  // робот
+  robot(sx(d.x), sy(d.y), th, Math.max(VS, 110), LEDC[d.led] || LEDC.o);
+}
+function arrow(x, y, dx, dy, c) {
+  const L2 = Math.hypot(dx, dy); if (L2 < 3) return; const ux = dx / L2, uy = dy / L2, h = 10;
+  g.strokeStyle = g.fillStyle = c; g.lineWidth = 3; g.beginPath(); g.moveTo(x, y); g.lineTo(x + dx - ux * h * .6, y + dy - uy * h * .6); g.stroke();
+  g.beginPath(); g.moveTo(x + dx, y + dy); g.lineTo(x + dx - ux * h - uy * h * .5, y + dy - uy * h + ux * h * .5); g.lineTo(x + dx - ux * h + uy * h * .5, y + dy - uy * h - ux * h * .5); g.closePath(); g.fill();
+}
+function robot(x, y, th, s, led) {
+  g.save(); g.translate(x, y); g.rotate(-th);
+  g.fillStyle = 'rgba(0,0,0,.22)'; g.beginPath(); g.ellipse(2, 3, 0.15 * s, 0.13 * s, 0, 0, 7); g.fill();
+  g.fillStyle = '#17191c'; for (const [wx, wy] of [[-0.075, 0.118], [0.075, 0.118], [-0.075, -0.118], [0.075, -0.118]]) { g.beginPath(); g.roundRect((wx - 0.034) * s, (wy - 0.017) * s, 0.068 * s, 0.034 * s, 3); g.fill(); }
+  g.fillStyle = C['--obs']; g.beginPath(); g.roundRect(-0.13 * s, -0.1 * s, 0.26 * s, 0.2 * s, 0.03 * s); g.fill();
+  g.fillStyle = C['--pan']; g.beginPath(); g.roundRect(-0.118 * s, -0.087 * s, 0.236 * s, 0.174 * s, 0.022 * s); g.fill();
+  g.fillStyle = '#2a6fb0'; for (const a of SA) { g.save(); g.rotate(-a * Math.PI / 180); g.fillRect(0.097 * s, -0.022 * s, 0.018 * s, 0.044 * s); g.restore(); }
+  g.fillStyle = led; g.strokeStyle = '#fff'; g.lineWidth = 1.5; g.beginPath(); g.arc(-0.02 * s, 0.03 * s, Math.max(4, 0.026 * s), 0, 7); g.fill(); g.stroke();
+  g.strokeStyle = C['--ink']; g.lineWidth = 2; g.beginPath(); g.moveTo(-0.05 * s, -0.035 * s); g.lineTo(0.06 * s, -0.035 * s); g.stroke();
+  g.fillStyle = C['--ink']; g.beginPath(); g.moveTo(0.08 * s, -0.035 * s); g.lineTo(0.055 * s, -0.05 * s); g.lineTo(0.055 * s, -0.02 * s); g.closePath(); g.fill();
+  g.restore();
+}
+cv.addEventListener('click', e => {
+  const b = cv.getBoundingClientRect(), x = (e.clientX - b.left - VX) / VS, y = (VY - (e.clientY - b.top)) / VS;
+  const p = [Math.round(x * 100) / 100, Math.round(y * 100) / 100];
+  if (S.pick === 'goal') S.wps = [p]; else if (S.wps.length < 20) S.wps.push(p);
+  wpText(); render();
+});
+function wpText() {
+  if (!S.wps.length) { $('lvWpTxt').textContent = t('lv_wp_none'); return; }
+  let Lsum = 0, px = S.tel ? S.tel.x : 0, py = S.tel ? S.tel.y : 0;
+  for (const [x, y] of S.wps) { Lsum += Math.hypot(x - px, y - py); px = x; py = y; }
+  $('lvWpTxt').textContent = t('lv_wp_list', { n: S.wps.length, L: Lsum }) + ': ' + S.wps.map(([x, y], i) => `${i + 1} (${fmt(x)}; ${fmt(y)})`).join(', ');
+}
+$('lvZi').onclick = () => { S.autoFit = false; S.view.half = Math.max(0.5, S.view.half / 1.4); render(); };
+$('lvZo').onclick = () => { S.autoFit = false; S.view.half = Math.min(20, S.view.half * 1.4); render(); };
+$('lvZf').onclick = () => { S.autoFit = true; render(); };
+$('lvPick').addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; for (const x of $('lvPick').children) x.setAttribute('aria-pressed', x === b); S.pick = b.dataset.pk; });
+$('lvClrWp').onclick = () => { S.wps = []; wpText(); render(); };
+$('lvClrMap').onclick = () => { S.trail = []; S.pts = []; render(); };
+
+/* ===== командалар ===== */
+document.querySelector('.lvtabs').addEventListener('click', e => {
+  const b = e.target.closest('[data-lalgo]'); if (!b) return;
+  S.algo = b.dataset.lalgo; for (const x of document.querySelectorAll('[data-lalgo]')) x.setAttribute('aria-pressed', x === b);
+  send({ c: 'algo', a: S.algo }); buildPar(); render();
+});
+$('lvGo').onclick = () => { if (!S.wps.length) { wpText(); return; } send({ c: 'algo', a: S.algo }); send({ c: 'go', a: S.algo, pts: S.wps }); };
+$('lvStop').onclick = $('lvStop2').onclick = () => { stopHold(); send({ c: 'stop' }); };
+for (const b of document.querySelectorAll('[data-act]')) b.onclick = () => { send({ c: 'act', a: b.dataset.act }); if (b.dataset.act === 'r') { S.trail = []; S.pts = []; render(); } };
+$('lvSp').oninput = e => { S.spd = +e.target.value; $('lvSpO').textContent = S.spd + ' %'; send({ c: 'speed', v: S.spd }); };
+let hold = null, holdLR = [0, 0];
+function startHold(l, r) { holdLR = [l, r]; clearInterval(hold); const f = () => send({ c: 'drive', l: holdLR[0] * S.spd, r: holdLR[1] * S.spd }); f(); hold = setInterval(f, 100); }
+function stopHold() { if (hold) { clearInterval(hold); hold = null; send({ c: 'stop' }); } for (const b of document.querySelectorAll('[data-d]')) b.classList.remove('on'); }
+for (const b of document.querySelectorAll('[data-d]')) {
+  const [l, r] = b.dataset.d.split(',').map(Number);
+  b.addEventListener('pointerdown', e => { e.preventDefault(); b.setPointerCapture(e.pointerId); b.classList.add('on'); startHold(l, r); });
+  b.addEventListener('pointerup', stopHold); b.addEventListener('pointercancel', stopHold);
+}
+const keys = {};
+addEventListener('keydown', e => {
+  if (!S.conn || /INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName)) return;
+  const k = e.key.toLowerCase(); if (!'wasd '.includes(k) || k === '') return;
+  const r = $('live').getBoundingClientRect(); if (r.bottom < 0 || r.top > innerHeight) return;
+  e.preventDefault(); if (k === ' ') { stopHold(); return; } if (keys[k]) return; keys[k] = 1; keyDrive();
+});
+addEventListener('keyup', e => { const k = e.key.toLowerCase(); if ('wasd'.includes(k) && keys[k]) { keys[k] = 0; keyDrive(); } });
+function keyDrive() {
+  const y = (keys.w ? 1 : 0) - (keys.s ? 1 : 0), x = (keys.d ? 1 : 0) - (keys.a ? 1 : 0);
+  if (!x && !y) { stopHold(); return; }
+  let l = y + x, r = y - x; const m = Math.max(1, Math.abs(l), Math.abs(r)); startHold(l / m, r / m);
+}
+for (const c of document.querySelectorAll('[data-cfg]')) c.onchange = () => send({ c: 'set', k: c.dataset.cfg, v: c.checked ? 1 : 0 });
+for (const c of document.querySelectorAll('[data-num]')) c.onchange = () => send({ c: 'set', k: c.dataset.num, v: +c.value });
+$('lvWifi').onclick = () => { if ($('lvWs').value) send({ c: 'wifi', s: $('lvWs').value, p: $('lvWp').value }); };
+
+/* ===== әдіс параметрлері ===== */
+function buildPar() {
+  const a = S.algo, P = (S.tel && S.tel.par) || NAV.DEFAULTS[a];
+  const vmax = S.tel && S.tel.par ? S.tel.par.vmax : 0.2;
+  $('lvParams').innerHTML = `<h3 style="margin:0">${t('lv_params', { a: a === 'bug' ? 'Bug2' : a.toUpperCase() })}</h3>` +
+    `<label class="rng"><span>${t('lv_vmax')}</span><output id="lpo_vmax">${vmax}</output><input type="range" id="lp_vmax" min="0.1" max="0.45" step="0.01" value="${vmax}"></label>` +
+    PAR[a].map(([k, mn, mx, st]) => k === 'escape'
+      ? `<label class="chk"><input type="checkbox" id="lp_${k}" ${P[k] ? 'checked' : ''}>${t(a + '_' + k)}</label>`
+      : `<label class="rng"><span>${t(a + '_' + k)}</span><output id="lpo_${k}">${P[k]}</output><input type="range" id="lp_${k}" min="${mn}" max="${mx}" step="${st}" value="${P[k]}"></label>`).join('');
+  for (const k of ['vmax'].concat(PAR[a].map(p => p[0]))) {
+    const el = $('lp_' + k); if (!el) continue;
+    el.addEventListener('input', () => { if ($('lpo_' + k)) $('lpo_' + k).textContent = el.value; });
+    el.addEventListener('change', () => send({ c: 'par', k, v: el.type === 'checkbox' ? (el.checked ? 1 : 0) : +el.value }));
+  }
+}
+
+/* ===== тіл және іске қосу ===== */
+function relang() { buildSens(); buildPar(); connBtn(); status(stKey, stCls, stArg); wpText(); drawLog(); showTst(); mon(); render(); }
+$('langSeg').addEventListener('click', () => setTimeout(relang, 0));
+const ro = new ResizeObserver(() => render()); ro.observe($('lvWorld'));
+new MutationObserver(() => { readCol(); render(); }).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { readCol(); render(); });
+setInterval(() => { if (S.tel) mon(); }, 250);
+function boot() { readCol(); relang(); status('lv_st_off', ''); }
+if (document.readyState === 'loading') addEventListener('DOMContentLoaded', boot); else boot();
+setTimeout(() => { readCol(); relang(); }, 1600);
+window.v15live = { onTel, S };   // тестілеу үшін
+}

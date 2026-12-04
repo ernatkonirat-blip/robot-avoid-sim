@@ -158,3 +158,28 @@ footer{font-size:14px;color:var(--mut)}
 .fade{animation:fd .35s ease-out}
 @keyframes fd{from{opacity:.25;transform:translateY(4px)}to{opacity:1;transform:none}}
 @media(prefers-reduced-motion:reduce){.hz,.fade{animation:none}.srow .meter i{transition:none}}
+/* ----- Нақты робот бөлімі ----- */
+.lv .stage .tabs{margin-bottom:0}
+.lvworld{aspect-ratio:4/3}
+.lvempty{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);max-width:80%;text-align:center;color:var(--mut);font-size:15px;background:var(--pan);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+.lvempty[hidden]{display:none}
+.dpad{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;max-width:260px;margin:0 auto;width:100%}
+.dpad button{min-height:56px;justify-content:center;touch-action:none;user-select:none;-webkit-user-select:none}
+.dpad button:active,.dpad button.on{background:var(--sig);border-color:var(--sig);color:var(--sigk)}
+button.stopb{background:var(--bad);border-color:var(--bad);color:#fff}
+.lv .row{display:flex;flex-wrap:wrap;gap:8px}
+.lv .row>button{flex:1 1 auto;justify-content:center}
+.nums{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;font-size:14px}
+.nums label{display:flex;flex-direction:column;gap:4px}
+.nums input{font:16px Archivo,system-ui,sans-serif;min-height:40px;padding:4px 8px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--ink);width:100%}
+details.panel summary{cursor:pointer;min-height:32px;display:flex;align-items:center}
+.ledrow{display:flex;gap:12px;align-items:center}
+.ledrow b{display:block;font-size:17px}
+.ledrow small{color:var(--mut);font-size:14px}
+.bigled{width:34px;height:34px;border-radius:50%;background:#3a3d42;border:3px solid var(--line);flex:none;transition:background .2s,box-shadow .2s}
+.lsrow{display:grid;grid-template-columns:minmax(0,1fr) 62px 78px;gap:2px 8px;font-size:14px;padding:5px 0;border-bottom:1px solid var(--line);align-items:center}
+.lsrow:last-child{border-bottom:0}
+.lsrow .v{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.lsrow .meter{grid-column:1/-1;height:8px;border-radius:4px;background:var(--line);overflow:hidden}
+.lsrow .meter i{display:block;height:100%;border-radius:4px}
+#lvLog li{grid-template-columns:70px minmax(0,1fr)}

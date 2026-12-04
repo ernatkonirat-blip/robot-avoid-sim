@@ -23,7 +23,7 @@
    </div>
    <div class="lang" role="group" aria-label="Тіл / Язык" id="langSeg"><button data-l="kk" aria-pressed="true">ҚАЗ</button><button data-l="ru" aria-pressed="false">РУС</button></div>
   </div>
-  <nav class="jump" aria-label="Menu"><a href="#sim" data-t="nav_sim"></a><a href="#cmp" data-t="nav_cmp"></a><a href="#theory" data-t="nav_th"></a><a href="#robot" data-t="nav_rob"></a></nav>
+  <nav class="jump" aria-label="Menu"><a href="#sim" data-t="nav_sim"></a><a href="#cmp" data-t="nav_cmp"></a><a href="#theory" data-t="nav_th"></a><a href="#robot" data-t="nav_rob"></a><a href="#live" data-t="nav_live"></a></nav>
  </div>
  <div class="hz"></div>
 </header>
@@ -214,10 +214,107 @@
  </div>
 </div></section>
 
+<section id="live" class="band alt"><div class="wrap">
+ <h2 data-t="lv_h"></h2>
+ <p class="lead" data-t="lv_lead"></p>
+ <div class="sim lv">
+  <aside class="stack">
+   <div class="panel stack">
+    <h3 style="margin:0" data-t="lv_conn"></h3>
+    <div class="seg" style="--n:2" id="lvTr"><button data-tr="mqtt" aria-pressed="true">Wi-Fi<small>MQTT</small></button><button data-tr="usb" aria-pressed="false"><span data-t="lv_usb"></span><small>Web Serial</small></button></div>
+    <div id="lvMq" class="stack" style="gap:8px">
+     <label><span class="lbl" data-t="lv_rid"></span><input id="lvId" placeholder="V15-3FA2C1" autocomplete="off" spellcheck="false" style="font:16px Archivo,system-ui,sans-serif;min-height:44px;padding:6px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--ink);width:100%;text-transform:uppercase"></label>
+     <p class="hint" data-t="lv_rid_h"></p>
+     <label><span class="lbl" data-t="lv_broker"></span><select id="lvBroker"><option value="wss://broker.hivemq.com:8884/mqtt">broker.hivemq.com</option><option value="wss://broker.emqx.io:8084/mqtt">broker.emqx.io</option></select></label>
+    </div>
+    <p class="hint" id="lvUsbH" hidden data-t="lv_usb_h"></p>
+    <button class="go" id="lvConn"><svg viewBox="0 0 24 24"><path d="M9 7V3M15 7V3M7 7h10v4a5 5 0 0 1-10 0z"/><path d="M12 16v5"/></svg><span id="lvConnT"></span></button>
+    <p class="pill" id="lvSt" style="margin:0;text-align:center"></p>
+   </div>
+   <div class="panel stack">
+    <h3 style="margin:0" data-t="lv_manual"></h3>
+    <div class="dpad"><span></span><button data-d="1,1" aria-label="↑"><svg viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button><span></span><button data-d="-1,1" aria-label="↶"><svg viewBox="0 0 24 24"><path d="M9 14L4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-2"/></svg></button><button class="stopb" id="lvStop2" aria-label="■"><svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></svg></button><button data-d="1,-1" aria-label="↷"><svg viewBox="0 0 24 24"><path d="M15 14l5-5-5-5"/><path d="M20 9H10a6 6 0 0 0 0 12h2"/></svg></button><span></span><button data-d="-1,-1" aria-label="↓"><svg viewBox="0 0 24 24"><path d="M12 5v14M6 13l6 6 6-6"/></svg></button><span></span></div>
+    <label class="rng"><span data-t="lv_speed"></span><output id="lvSpO">50 %</output><input type="range" id="lvSp" min="20" max="100" step="5" value="50"></label>
+    <p class="hint" data-t="lv_keys"></p>
+    <div class="row"><button data-act="f" data-t="lv_tf"></button><button data-act="g" data-t="lv_tg"></button><button data-act="h" data-t="lv_th"></button></div>
+    <div class="row"><button data-act="r" data-t="lv_tr"></button><button data-act="c" data-t="lv_tc"></button></div>
+    <p class="hint" id="lvTst"></p>
+   </div>
+   <details class="panel stack" id="lvSetup">
+    <summary><b data-t="lv_setup"></b></summary>
+    <div class="stack" style="gap:6px;margin-top:10px">
+     <label class="chk"><input type="checkbox" data-cfg="swapLR"><span data-t="lv_swapLR"></span></label>
+     <label class="chk"><input type="checkbox" data-cfg="invL"><span data-t="lv_invL"></span></label>
+     <label class="chk"><input type="checkbox" data-cfg="invR"><span data-t="lv_invR"></span></label>
+     <label class="chk"><input type="checkbox" data-cfg="gyroRev"><span data-t="lv_gyroRev"></span></label>
+     <label class="chk"><input type="checkbox" data-cfg="guard"><span data-t="lv_guard"></span></label>
+     <div class="nums">
+      <label><span data-t="lv_pwmMin"></span><input type="number" data-num="pwmMin" step="1" min="0" max="90"></label>
+      <label><span data-t="lv_vReal"></span><input type="number" data-num="vReal" step="0.01" min="0.05"></label>
+      <label><span data-t="lv_wheelR"></span><input type="number" data-num="wheelR" step="0.0005" min="0.01"></label>
+      <label><span data-t="lv_slots"></span><input type="number" data-num="slots" step="1" min="1"></label>
+     </div>
+     <h3 style="margin:10px 0 0" data-t="lv_wifi_h"></h3>
+     <div class="nums"><label><span data-t="lv_wifi_s"></span><input id="lvWs" autocomplete="off"></label><label><span data-t="lv_wifi_p"></span><input id="lvWp" type="password" autocomplete="off"></label></div>
+     <button id="lvWifi"><span data-t="lv_wifi_b"></span></button>
+     <p class="hint" data-t="lv_wifi_hint"></p>
+    </div>
+   </details>
+  </aside>
+
+  <div class="stage">
+   <div class="tabs lvtabs" role="group" aria-label="APF / VFH / Bug2">
+    <button class="tab" data-lalgo="apf" style="--c:var(--apf)" aria-pressed="true"><span class="led"><i></i></span><b>APF</b><small data-t="lv_led_b"></small></button>
+    <button class="tab" data-lalgo="vfh" style="--c:var(--vfh)" aria-pressed="false"><span class="led"><i></i></span><b>VFH</b><small data-t="lv_led_g"></small></button>
+    <button class="tab" data-lalgo="bug" style="--c:var(--bug)" aria-pressed="false"><span class="led"><i></i></span><b>Bug2</b><small data-t="lv_led_y"></small></button>
+   </div>
+   <div class="world lvworld" id="lvWorld"><canvas id="lvCv"></canvas><div class="lvempty" id="lvEmpty" data-t="lv_empty"></div></div>
+   <div class="ctl">
+    <div class="seg" style="--n:2;min-width:220px" id="lvPick"><button data-pk="goal" aria-pressed="true" data-t="lv_pm_goal"></button><button data-pk="route" aria-pressed="false" data-t="lv_pm_route"></button></div>
+    <button class="go" id="lvGo"><svg viewBox="0 0 24 24"><path d="M7 4l13 8-13 8z"/></svg><span data-t="lv_go"></span></button>
+    <button class="stopb" id="lvStop"><svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></svg><span data-t="lv_stop"></span></button>
+   </div>
+   <div class="ctl">
+    <button id="lvClrWp"><svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg><span data-t="lv_clr_wp"></span></button>
+    <button id="lvClrMap"><svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg><span data-t="lv_clr_map"></span></button>
+    <div class="seg sp" style="--n:3;min-width:150px"><button id="lvZo" aria-label="−">−</button><button id="lvZf" data-t="lv_fit"></button><button id="lvZi" aria-label="+">+</button></div>
+   </div>
+   <p class="hint" id="lvWpTxt"></p>
+   <div class="panel stack" id="lvParams"></div>
+  </div>
+
+  <aside class="mon stack">
+   <div class="panel">
+    <h3 data-t="lv_mon"></h3>
+    <div class="ledrow"><span class="bigled" id="lvLed"></span><div><b id="lvLedT"></b><small id="lvMode"></small></div></div>
+    <div class="grid2" style="margin-top:10px">
+     <div class="kpi"><small data-t="lv_k_pos"></small><b id="lvPos">–</b></div>
+     <div class="kpi"><small data-t="lv_k_th"></small><b id="lvTh">–</b></div>
+     <div class="kpi"><small data-t="k_v"></small><b id="lvV">–</b></div>
+     <div class="kpi"><small data-t="k_w"></small><b id="lvW">–</b></div>
+     <div class="kpi"><small data-t="lv_k_wp"></small><b id="lvWp2">–</b></div>
+     <div class="kpi"><small data-t="k_dg"></small><b id="lvDg">–</b></div>
+     <div class="kpi"><small data-t="lv_k_enc"></small><b id="lvEnc">–</b></div>
+     <div class="kpi"><small data-t="lv_k_mot"></small><b id="lvMot">–</b></div>
+    </div>
+   </div>
+   <div class="panel">
+    <h3 data-t="sens_h"></h3>
+    <div id="lvSens"></div>
+   </div>
+   <div class="panel">
+    <h3 data-t="lv_log"></h3>
+    <ul class="log" id="lvLog"></ul>
+   </div>
+  </aside>
+ </div>
+</div></section>
+
 <footer class="band"><div class="wrap" data-t="foot"></div></footer>
 
 <script src="core.js"></script>
 <script src="i18n.js"></script>
 <script src="app.js"></script>
+<script src="live.js"></script>
 </body>
 </html>
