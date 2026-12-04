@@ -22,8 +22,8 @@
 ## Робот прошивкасы
 `firmware/robot_v15/robot_v15.ino` — ESP32 үшін толық код: APF, VFH, Bug2 автоматты режимі, RGB LED (APF көк, VFH жасыл, Bug2 сары, қауіп қызыл), 5 × HC-SR04, MPU-6050, LM393, роботтың өз веб-беті.
 
-1. Arduino IDE → Library Manager → **PubSubClient** (Nick O'Leary) орнату.
-2. Tools → Board → **ESP32 Dev Module**, Tools → Partition Scheme → **Huge APP (3MB No OTA)**, Upload.
+1. Әдепкіде `#define USE_WIFI 0` — тек Bluetooth + USB: қосымша кітапхана мен жад баптауы керек емес, Upload.
+2. Wi-Fi керек болса: `USE_WIFI 1`, Library Manager → **PubSubClient**, Tools → Board → **ESP32 Dev Module**, Partition Scheme → **Huge APP (3MB No OTA)**.
 3. Serial Monitor (115200): робот ID-ы шығады, мысалы `V15-3FA2C1`.
 4. Bluetooth (әдепкі): сайттағы «Нақты робот» → Bluetooth → «Қосылу» → тізімнен `ROBOT-V15-…` таңда (Chrome/Edge, компьютер немесе Android).
 5. Wi-Fi керек болса: «Роботты баптау» → «Роботтың байланыс түрі» → Wi-Fi. Роботтың Wi-Fi-ын орнату: сайттағы «Нақты робот» → USB кабель → «Роботты баптау» → Wi-Fi аты мен құпиясөз → «Роботқа жіберу» (немесе ROBOT-V15 желісі → http://192.168.4.1 → Баптау).
