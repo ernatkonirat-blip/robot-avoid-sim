@@ -235,6 +235,11 @@
     <button class="go" id="lvConn"><svg viewBox="0 0 24 24"><path d="M9 7V3M15 7V3M7 7h10v4a5 5 0 0 1-10 0z"/><path d="M12 16v5"/></svg><span id="lvConnT"></span></button>
     <p class="pill" id="lvSt" style="margin:0;text-align:center"></p>
    </div>
+   <div class="panel stack" id="lvWz">
+    <h3 style="margin:0" data-t="lv_wz_h"></h3>
+    <p class="hint" id="lvWzT" style="margin:0"></p>
+    <div class="row" id="lvWzB"></div>
+   </div>
    <div class="panel stack">
     <h3 style="margin:0" data-t="lv_manual"></h3>
     <div class="dpad"><span></span><button data-d="1,1" aria-label="↑"><svg viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button><span></span><button data-d="-1,1" aria-label="↶"><svg viewBox="0 0 24 24"><path d="M9 14L4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-2"/></svg></button><button class="stopb" id="lvStop2" aria-label="■"><svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></svg></button><button data-d="1,-1" aria-label="↷"><svg viewBox="0 0 24 24"><path d="M15 14l5-5-5-5"/><path d="M20 9H10a6 6 0 0 0 0 12h2"/></svg></button><span></span><button data-d="-1,-1" aria-label="↓"><svg viewBox="0 0 24 24"><path d="M12 5v14M6 13l6 6 6-6"/></svg></button><span></span></div>
@@ -278,7 +283,7 @@
     <div class="seg" style="--n:2;min-width:260px;flex:1" id="lvMode2"><button data-md="goal" aria-pressed="true"><span data-t="lv_md_goal"></span><small data-t="lv_md_goal_s"></small></button><button data-md="map" aria-pressed="false"><span data-t="lv_md_map"></span><small data-t="lv_md_map_s"></small></button></div>
    </div>
    <label class="rng" id="lvDurW" hidden><span data-t="lv_dur"></span><output id="lvDurO">120 с</output><input type="range" id="lvDur" min="30" max="300" step="10" value="120"></label>
-   <div class="world lvworld" id="lvWorld"><canvas id="lvCv"></canvas><div class="lvempty" id="lvEmpty" data-t="lv_empty"></div></div>
+   <div class="world lvworld" id="lvWorld"><canvas id="lvCv"></canvas><div class="lvview" id="lvView" hidden><span id="lvViewT"></span><button id="lvViewX" data-t="lv_hist_back"></button></div><div class="lvempty" id="lvEmpty" data-t="lv_empty"></div></div>
    <div class="layers">
     <label class="chk"><input type="checkbox" id="lvLGrid" checked><span data-t="lv_l_grid"></span></label>
     <label class="chk"><input type="checkbox" id="lvLObs" checked><span data-t="lv_l_obs"></span></label>
@@ -296,6 +301,10 @@
     <div class="seg sp" style="--n:3;min-width:150px"><button id="lvZo" aria-label="−">−</button><button id="lvZf" data-t="lv_fit"></button><button id="lvZi" aria-label="+">+</button></div>
    </div>
    <p class="hint" id="lvWpTxt"></p>
+   <div class="panel stack" id="lvHist">
+    <div class="hrow"><h3 style="margin:0" data-t="lv_hist_h"></h3><div class="row" style="margin:0"><button id="lvSaveRun"><svg viewBox="0 0 24 24"><path d="M5 3h11l3 3v15H5z"/><path d="M8 3v5h8V3M8 21v-7h8v7"/></svg><span data-t="lv_hist_save"></span></button><button id="lvExpRuns"><svg viewBox="0 0 24 24"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg>JSON</button></div></div>
+    <div class="scroll"><table id="lvRuns"><thead></thead><tbody></tbody></table></div>
+   </div>
    <div class="panel stack" id="lvParams"></div>
   </div>
 

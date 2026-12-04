@@ -184,3 +184,11 @@ details.panel summary{cursor:pointer;min-height:32px;display:flex;align-items:ce
 .lsrow .meter i{display:block;height:100%;border-radius:4px}
 #lvLog li{grid-template-columns:70px minmax(0,1fr)}
 #lvObs li{display:block}
+
+.lvview{position:absolute;left:8px;right:8px;top:8px;display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;background:var(--sig);color:var(--sigk);border-radius:9px;padding:6px 8px 6px 12px;font-weight:700;font-size:14px}
+.lvview[hidden]{display:none}
+.lvview button{min-height:36px;background:var(--sigk);color:var(--sig);border:0}
+#lvRuns td button{min-height:34px;padding:0 10px;font-size:13px}
+#lvRuns td.acts{white-space:nowrap;text-align:right}
+#lvRuns tr.on td{background:color-mix(in srgb,var(--sig) 14%,transparent)}
+#lvWz .row>button{flex:1 1 auto;justify-content:center}

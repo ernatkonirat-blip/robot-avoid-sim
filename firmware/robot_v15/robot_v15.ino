@@ -211,11 +211,11 @@ inline void markSeen(int k) { seenB[k >> 3] |= (1 << (k & 7)); }
 inline bool isSeen(int k) { return seenB[k >> 3] & (1 << (k & 7)); }
 int seenCount = 0;
 int cellIdx(float x, float y) { int cx = (int)floor((x + GO) / GS), cy = (int)floor((y + GO) / GS); return (cx < 0 || cy < 0 || cx >= GN || cy >= GN) ? -1 : cy * GN + cx; }
-void himmUpdate(int i, float d) {
+void himmUpdate(int i, float d, bool hit) {   // d < 0: шағылу жоқ; hit = false: сенімсіз өлшеу — тек бос жолды тазалау
   float a = theta() + SONAR_ANG[i] * DEG_TO_RAD, sx = px + SONAR_OFF * cos(a), sy = py + SONAR_OFF * sin(a);
-  float dd = d < 0 ? SONAR_MAX : d, lim = min(dd, 2.5f);
+  float dd = d < 0 ? SONAR_MAX : (hit ? d : max(0.0f, d - 0.15f)), lim = min(dd, 2.5f);
   for (float t = 0.05; t < lim - 0.06; t += GS * 0.9) { int k = cellIdx(sx + t * cos(a), sy + t * sin(a)); if (k >= 0) { if (!isSeen(k)) { markSeen(k); seenCount++; } if (grid[k] > 0) grid[k]--; } }
-  if (d > 0 && d < 2.5) { int k = cellIdx(sx + d * cos(a), sy + d * sin(a)); if (k >= 0) { if (!isSeen(k)) { markSeen(k); seenCount++; } grid[k] = min(15, grid[k] + 3); } }
+  if (hit && d > 0 && d < 2.5) { int k = cellIdx(sx + d * cos(a), sy + d * sin(a)); if (k >= 0) { if (!isSeen(k)) { markSeen(k); seenCount++; } grid[k] = min(15, grid[k] + 3); } }
 }
 
 // ================== 5 × HC-SR04 ==================
@@ -240,7 +240,13 @@ void sonarStep() {
     if (echoDone || micros() - sonarTrigUs > SONAR_TIMEOUT_US + 2000) {
       uint32_t te = echoDone ? echoFall - echoRise : 0;
       if (echoDone && te > 100 && te < SONAR_TIMEOUT_US) { sonarT[i] = te; sonarD[i] = te * 343.0e-6 / 2.0; } else { sonarT[i] = 0; sonarD[i] = -1; }
-      himmUpdate(i, sonarD[i]);
+      // Шуды сүзу: тез бұрылғанда картаға жазбау; кедергіні екі рет қатар бірдей өлшенсе ғана белгілеу
+      static float prevD[NS] = {-1, -1, -1, -1, -1};
+      if (fabs(gz) < 60) {
+        float d = sonarD[i]; bool ok = d > 0 && prevD[i] > 0 && fabs(d - prevD[i]) < 0.10;
+        himmUpdate(i, d, ok);
+      }
+      prevD[i] = sonarD[i];
       sonarWaiting = false; sonarNextMs = millis() + SONAR_GAP_MS; sonarCur = (i + 1) % NS;
     }
   } else if ((int32_t)(millis() - sonarNextMs) >= 0) sonarFire(sonarCur);
@@ -253,7 +259,8 @@ uint16_t evN = 0; String evK = ""; float evA = 0, evB = 0;
 void event(const char* k, float a = 0, float b = 0) { evN++; evK = k; evA = a; evB = b; Serial.printf("[оқиға] %s %.2f %.2f\n", k, a, b); }
 
 // ================== Режимдер ==================
-enum Mode { MANUAL, AUTO, DIST, TURN, EXPLORE };
+enum Mode { MANUAL, AUTO, DIST, TURN, EXPLORE, PROBE };
+char probeK = 0; uint32_t probeT0 = 0; long probeL0, probeR0; float probeY0;
 uint32_t exploreEnd = 0;
 Mode mode = MANUAL;
 enum Algo { APF, VFH, BUG };
@@ -424,6 +431,23 @@ void ctrlBug(float gx, float gy, float &v, float &w) {
   } else { float e = par.dw - right; w = constrain(4.5 * e, -1.5, 1.5); v = par.vmax * constrain((R2 - par.dw) / 0.6, 0.35, 0.85); bugSt = "FOLLOW"; }
 }
 
+// ---------- Соқтығысудан қорғау қабаты: картаға емес, тікелей датчикке сүйенеді ----------
+// Карта қате болса да (одометрия ауытқуы, шу), робот алдындағы кедергіге соғылмайды.
+int avoidSide = 0; uint32_t avoidUntil = 0, backUntil = 0;
+void safetyLayer(float &v, float &w) {
+  float f = rd(2), fl = rd(3), fr = rd(1), l = rd(4), r = rd(0);
+  if (millis() < backUntil) { v = -0.08; w = avoidSide * 0.6; return; }     // кері шегіну
+  if (f < 0.13 || fl < 0.10 || fr < 0.10) { backUntil = millis() + 500; if (!avoidSide) avoidSide = (fl + l > fr + r) ? 1 : -1; v = -0.08; w = 0; static uint32_t aMs = 0; if (millis() - aMs > 1500) { aMs = millis(); event("avoid", f); } return; }
+  bool block = f < 0.30 || fl < 0.22 || fr < 0.22;
+  if (block) {
+    if (!avoidSide || millis() > avoidUntil) avoidSide = (fl + l > fr + r) ? 1 : -1;   // ашығырақ жаққа
+    avoidUntil = millis() + 1000;
+    if (v > 0) v = 0;
+    if (fabs(w) < 0.9 || (w > 0) != (avoidSide > 0)) w = 1.3 * avoidSide;
+  } else if (millis() > avoidUntil) avoidSide = 0;
+  if (l < 0.12) w -= 0.8; if (r < 0.12) w += 0.8;                            // бүйірден тым жақын
+}
+
 // ---------- Автоматты режим: 20 Гц ----------
 uint32_t ctrlMs = 0;
 void autoStep() {
@@ -442,7 +466,7 @@ void autoStep() {
   float v = 0, w = 0;
   if (algo == APF) ctrlAPF(gx, gy, v, w); else if (algo == VFH) ctrlVFH(gx, gy, v, w); else ctrlBug(gx, gy, v, w);
   if (mode != AUTO) return;
-  if (rd(2) < 0.12 && v > 0) v = 0;                                  // соңғы қорғаныс
+  safetyLayer(v, w);                                                 // соқтығысудан қорғау қабаты
   driveVW(v, constrain(w, -2.0, 2.0));
 }
 
@@ -487,7 +511,7 @@ void exploreStep() {
   float v = 0, w = 0;
   if (algo == APF) ctrlAPF(egx, egy, v, w); else if (algo == VFH) ctrlVFH(egx, egy, v, w); else ctrlBug(egx, egy, v, w);
   if (mode != EXPLORE) { mode = EXPLORE; }                           // Bug2 «жол жоқ» десе де, жаңа мақсат таңдаймыз
-  if (rd(2) < 0.12 && v > 0) v = 0;
+  safetyLayer(v, w);
   driveVW(v, constrain(w, -2.0, 2.0));
 }
 
@@ -497,6 +521,27 @@ void obstacleWatch() {
   int bi = -1; float bd = 9;
   for (int i = 0; i < NS; i++) if (sonarD[i] > 0 && sonarD[i] < bd) { bd = sonarD[i]; bi = i; }
   if (bi >= 0 && bd < 0.5 && (millis() - obsMs > 3000 || (bi != obsLastS && millis() - obsMs > 1000))) { obsMs = millis(); obsLastS = bi; event("obs", bi, bd); }
+}
+
+// ---------- Бағыттарды тексеру шебері: f — алға, l — солға бұрылу, g — гироскоп таңбасын автоматты түзету ----------
+void startProbe(char k) { probeK = k; probeT0 = millis(); readTicks(probeL0, probeR0); probeY0 = yawDeg; mode = PROBE; }
+void probeStep() {
+  uint32_t dt = millis() - probeT0;
+  if (probeK == 'f') {
+    if (dt < 600) drive(55, 55);
+    else { stopAll(); mode = MANUAL; long l, r; readTicks(l, r); event("pf", labs(l - probeL0), labs(r - probeR0)); }
+  } else {
+    if (dt < 700) drive(-60, 60);                                       // сол жақ артқа, оң жақ алға = солға (сағат тіліне қарсы)
+    else if (dt < 1000) stopAll();
+    else {
+      mode = MANUAL; float dy = yawDeg - probeY0;
+      if (probeK == 'g') {
+        bool flip = dy < 0;                                             // солға бұрылғанда θ өсуі керек
+        if (flip) { cfg.gyroRev = !cfg.gyroRev; saveAll(); yawDeg = probeY0 - dy; }
+        event("pg", flip ? -dy : dy, flip);
+      } else event("pl", dy, 0);
+    }
+  }
 }
 
 // ---------- Сынақтар ----------
@@ -550,6 +595,8 @@ void handleCmd(const char* j) {
     else if (!strcmp(a, "r")) { resetPose(); event("reset"); } else if (!strcmp(a, "c")) { calibrateGyro(); event("calib"); }
   } else if (!strcmp(c, "algo") && jstr(j, "a", a, sizeof a)) {
     algo = !strcmp(a, "vfh") ? VFH : !strcmp(a, "bug") ? BUG : APF; if (mode == AUTO) resetSegment();
+  } else if (!strcmp(c, "probe") && jstr(j, "k", a, sizeof a)) {
+    if (mode == MANUAL) startProbe(a[0]);
   } else if (!strcmp(c, "explore")) {
     float sec = 120; jnum(j, "t", sec);
     if (jstr(j, "a", a, sizeof a)) algo = !strcmp(a, "vfh") ? VFH : !strcmp(a, "bug") ? BUG : APF;
@@ -586,7 +633,7 @@ String tCmd, tTel, tSt;
 uint32_t telMs = 0;
 int buildTel(char* b, int n, bool full) {
   long l, r; readTicks(l, r);
-  const char* md = mode == AUTO ? "AUTO" : mode == EXPLORE ? "MAP" : mode == DIST ? "DIST" : mode == TURN ? "TURN" : "MAN";
+  const char* md = mode == PROBE ? "TEST" : mode == AUTO ? "AUTO" : mode == EXPLORE ? "MAP" : mode == DIST ? "DIST" : mode == TURN ? "TURN" : "MAN";
   const char* al = algo == VFH ? "vfh" : algo == BUG ? "bug" : "apf";
   float gx = nwp ? wpx[min(iwp, nwp - 1)] : 0, gy = nwp ? wpy[min(iwp, nwp - 1)] : 0;
   int k = snprintf(b, n,
@@ -826,7 +873,7 @@ uint32_t doneMs = 0;
 void ledStep() {
   char c = 'o';
   if (mode == AUTO || mode == EXPLORE) c = frontMin() < 0.25 ? 'r' : (algo == APF ? 'b' : algo == VFH ? 'g' : 'y');
-  else if (mode == DIST || mode == TURN) c = 'w';
+  else if (mode == DIST || mode == TURN || mode == PROBE) c = 'w';
   else if (millis() - guardMs < 600) c = 'r';
   else if (evK == "done" && millis() - doneMs < 3000) c = ((millis() / 250) % 2) ? (algo == APF ? 'b' : algo == VFH ? 'g' : 'y') : 'o';
   if (c != ledCode) ledSet(c);
@@ -878,6 +925,7 @@ void loop() {
     if (mode == AUTO) autoStep();
     else if (mode == EXPLORE) exploreStep();
     else if (mode == DIST || mode == TURN) testStep();
+    else if (mode == PROBE) probeStep();
     else {
       if ((cmdL || cmdR) && millis() - lastCmdMs > LINK_TIMEOUT) stopAll();
       if (cfg.guard && cmdL > 0 && cmdR > 0 && frontMin() < 0.20) { stopAll(); if (millis() - guardMs > 1000) event("guard"); guardMs = millis(); }
