@@ -24,6 +24,8 @@ const NAV = (() => {
     slot: 0.05,       // бір өлшеу уақыты, с: кезек [артқы+радар, оң, артқы+радар, сол]
     stale: 1.5,       // радар секторы осыдан ескі болса — есепке алынбайды, с
     sonarOff: 0.11,   // сенсор центрден қашықтығы
+    zones: [0.15, 0.35, 0.60],   // қорғау аймақтары роботтың шетінен: 1 — қауіп, 2 — сақтық, 3 — байқау
+    clear: 0.15,      // кедергіні айналып өткенде шетінен қосымша саңылау, м
     range: 4.0, rmin: 0.02, cone: 15 * D2R
   };
   const W = 10, H = 7;
@@ -148,6 +150,7 @@ const NAV = (() => {
       this.radD = new Array(9).fill(ROBOT.range); this.radT = new Array(9).fill(-1e9); this.radI = 4; this.radLast = 4; this.radDir = 1; this.slotI = 0; this.sclk = 0;
       this.prevRad = new Array(9).fill(-1); this.radP = new Array(9).fill(null); this.prevPhys = [-1, -1, -1]; this.pend = [];
       this.safe = { side: 0, until: -1, back: -1 };
+      this.objs = []; this.objN = 0; this.objT = -1; this.zone = 0; this.sub = null; this.byp = null;
       this.trail = [[this.rb.x, this.rb.y]];
       this.events = [];
       this.M = { L: 0, T: 0, tp: 0, tpMax: 0, steps: 0, dmin: Infinity, Nc: 0, eg: 0, E: 0, smooth: 0 };
@@ -324,6 +327,79 @@ const NAV = (() => {
       own(ROBOT.side[0], this.side[0]); own(ROBOT.side[1], this.side[1]); own(ROBOT.rear, this.rear);
       return out;
     }
+    /* ---------- 3 қорғау аймағы: роботтың шетінен ең жақын нүктеге дейін ---------- */
+    zoneOf() {
+      let m = Infinity;
+      for (const p of this.localPts()) if (p.x > -0.05 || this.rb.v < 0) m = Math.min(m, Math.hypot(p.x, p.y) - ROBOT.R);
+      this.zoneD = m;
+      return m < ROBOT.zones[0] ? 1 : m < ROBOT.zones[1] ? 2 : m < ROBOT.zones[2] ? 3 : 0;
+    }
+    /* ---------- Кедергілерді анықтау: картадағы ұяшықтарды объектілерге біріктіру (0,2 м радиуста) ---------- */
+    detectObjects() {
+      const r = this.rb, gs = this.gs, gw = this.gw, gh = this.gh, G = this.grid, RAD = 25;
+      const cx0 = Math.max(0, Math.floor(r.x / gs) - RAD), cx1 = Math.min(gw - 1, Math.floor(r.x / gs) + RAD);
+      const cy0 = Math.max(0, Math.floor(r.y / gs) - RAD), cy1 = Math.min(gh - 1, Math.floor(r.y / gs) + RAD);
+      const lab = new Map(), out = [];
+      for (let cy = cy0; cy <= cy1; cy++) for (let cx = cx0; cx <= cx1; cx++) {
+        const k0 = cy * gw + cx; if (G[k0] < 3 || lab.has(k0)) continue;
+        const cells = [], st = [k0]; lab.set(k0, 1);
+        while (st.length) {
+          const k = st.pop(), x = k % gw, y = (k / gw) | 0; cells.push([x, y]);
+          for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) {   // 0,2 м-ден жақын бөліктер — бір кедергі (робот ол саңылаудан өтпейді)
+            const nx = x + dx, ny = y + dy; if (nx < cx0 || ny < cy0 || nx > cx1 || ny > cy1) continue;
+            const nk = ny * gw + nx; if (G[nk] >= 3 && !lab.has(nk)) { lab.set(nk, 1); st.push(nk); }
+          }
+        }
+        if (cells.length < 3) continue;                               // жалғыз ұяшық — шу, кедергі деп санамаймыз
+        let sx = 0, sy = 0, dmin = Infinity;
+        for (const [x, y] of cells) { const wx = (x + 0.5) * gs, wy = (y + 0.5) * gs; sx += wx; sy += wy; dmin = Math.min(dmin, hyp(wx - r.x, wy - r.y)); }
+        const mx = sx / cells.length, my = sy / cells.length, ux = (mx - r.x) / (hyp(mx - r.x, my - r.y) || 1), uy = (my - r.y) / (hyp(mx - r.x, my - r.y) || 1);
+        let a0 = Infinity, a1 = -Infinity, b0 = Infinity, b1 = -Infinity;   // ені (роботқа көлденең) және ұзындығы (бойлай)
+        for (const [x, y] of cells) { const wx = (x + 0.5) * gs - mx, wy = (y + 0.5) * gs - my, a = -wx * uy + wy * ux, b = wx * ux + wy * uy; a0 = Math.min(a0, a); a1 = Math.max(a1, a); b0 = Math.min(b0, b); b1 = Math.max(b1, b); }
+        // нақты пішіні: бас осьтер әдісі (PCA) — ұзындығы бас ось бойымен, ені оған перпендикуляр
+        let cxx = 0, cyy = 0, cxy = 0;
+        for (const [x, y] of cells) { const dx = (x + 0.5) * gs - mx, dy = (y + 0.5) * gs - my; cxx += dx * dx; cyy += dy * dy; cxy += dx * dy; }
+        const pa = 0.5 * Math.atan2(2 * cxy, cxx - cyy), pc = Math.cos(pa), ps = Math.sin(pa);
+        let l0 = Infinity, l1 = -Infinity, q0 = Infinity, q1 = -Infinity;
+        for (const [x, y] of cells) { const dx = (x + 0.5) * gs - mx, dy = (y + 0.5) * gs - my, l = dx * pc + dy * ps, q = -dx * ps + dy * pc; l0 = Math.min(l0, l); l1 = Math.max(l1, l); q0 = Math.min(q0, q); q1 = Math.max(q1, q); }
+        out.push({ x: mx + (l0 + l1) / 2 * pc - (q0 + q1) / 2 * ps, y: my + (l0 + l1) / 2 * ps + (q0 + q1) / 2 * pc, ang: pa,
+          len: l1 - l0 + gs, wid: q1 - q0 + gs, w: a1 - a0 + gs, h: b1 - b0 + gs, d: Math.max(0, dmin - ROBOT.R - gs / 2), n: cells.length, cells });
+      }
+      // есте сақтау: бұрын көрген кедергінің нөмірін сақтау (центрі 0,35 м ішінде болса — сол кедергі)
+      for (const o of out) {
+        const prev = this.objs.find(q => !q.used && hyp(q.x - o.x, q.y - o.y) < 0.35);
+        if (prev) { prev.used = true; o.id = prev.id; o.side = prev.side; } else { o.id = ++this.objN; this.log('obj_new', { i: o.id, w: o.wid, h: o.len }, 'info'); }
+      }
+      this.objs = out;
+    }
+    /* ---------- Енін ескеріп айналып өту: жолды жапқан кедергінің шетіне аралық мақсат қою ---------- */
+    bypass(g) {
+      const r = this.rb, dg = hyp(g.x - r.x, g.y - r.y), ag = Math.atan2(g.y - r.y, g.x - r.x), L = Math.min(dg, 1.6), inf = ROBOT.R + ROBOT.clear;
+      let best = null;
+      for (const o of this.objs) {
+        if (o.d > L) continue;
+        let block = false, lo = Infinity, hi = -Infinity, rLo = 0, rHi = 0;
+        for (const [x, y] of o.cells) {
+          const wx = (x + 0.5) * this.gs, wy = (y + 0.5) * this.gs, dx = wx - r.x, dy = wy - r.y, rr = hyp(dx, dy);
+          const along = dx * Math.cos(ag) + dy * Math.sin(ag), across = -dx * Math.sin(ag) + dy * Math.cos(ag);
+          if (along > 0 && along < L + 0.2 && Math.abs(across) < inf) block = true;
+          const phi = wrap(Math.atan2(dy, dx) - ag), del = Math.asin(Math.min(1, inf / Math.max(rr, inf)));
+          if (phi + del > hi) { hi = phi + del; rHi = rr; } if (phi - del < lo) { lo = phi - del; rLo = rr; }
+        }
+        if (block && (!best || o.d < best.o.d)) best = { o, lo, hi, rLo, rHi };
+      }
+      if (!best) { this.byp = null; return null; }
+      const { o, lo, hi, rLo, rHi } = best;
+      let side = o.side || 0;
+      const cL = Math.abs(hi), cR = Math.abs(lo);
+      if (!side) side = cL <= cR ? 1 : -1;
+      else if ((side > 0 ? cL : cR) > 1.6 * (side > 0 ? cR : cL)) side = -side;   // гистерезис: тек айқын тиімді болса ауыстыру
+      o.side = side;
+      const prevO = this.objs.find(q => q.id === o.id); if (prevO) prevO.side = side;
+      const ang = ag + (side > 0 ? hi : lo) + side * 0.08, dist = Math.min(Math.max(side > 0 ? rHi : rLo, 0.4) + 0.1, 1.6, dg);
+      this.byp = { id: o.id, side, w: o.w };
+      return { x: r.x + dist * Math.cos(ang), y: r.y + dist * Math.sin(ang) };
+    }
     frontClear() {   // алдыңғы «дәліздегі» (ені 2 × 0,18 м) ең жақын нүктеге дейін, датчиктен есептегенде
       let m = ROBOT.range;
       for (const p of this.localPts()) if (p.x > 0 && Math.abs(p.y) < 0.18) m = Math.min(m, p.x - ROBOT.sonarOff);
@@ -341,6 +417,7 @@ const NAV = (() => {
         if (Math.abs(p.x) < 0.16) { if (p.y > 0) sideL = Math.min(sideL, p.y); else sideR = Math.min(sideR, -p.y); }
       }
       this.safeGap = gap;
+      this.zone = this.zoneOf();
       const rearBlocked = gapB < 0.06, open = lOpen >= rOpen ? 1 : -1;
       let v = u.v, w = u.w;
       if (t < S.back) { if (rearBlocked) { v = 0; w = S.side * 1.2; } else { v = -0.08; w = S.side * 0.6; } return { v, w, safe: 'back' }; }
@@ -503,11 +580,18 @@ const NAV = (() => {
       const t0 = (typeof performance !== 'undefined' ? performance : Date).now();
       let u;
       this.himm();
+      if (this.t - this.objT >= 0.25) { this.objT = this.t; this.detectObjects(); }
       if (this.ex) u = this.exploreStep();
       if (u) { /* бос бағыт жоқ: орнында бұрылу */ }
-      else if (this.cfg.algo === 'apf') u = this.ctrlAPF();
-      else if (this.cfg.algo === 'vfh') u = this.ctrlVFH();
-      else u = this.ctrlBug();
+      else if (this.cfg.algo === 'bug') u = this.ctrlBug();   // Bug2 кедергі шекарасымен өзі жүреді
+      else if (this.cfg.algo === 'apf') { this.sub = null; this.byp = null; u = this.ctrlAPF(); }   // APF: таза әдіс (аралық мақсат APF-ті нашарлатты: 16 → 11 / 30)
+      else {
+        const G0 = this.goal, sg = this.bypass(G0);
+        this.sub = sg;
+        if (sg) this.goal = sg;
+        u = this.ctrlVFH();
+        this.goal = G0;
+      }
       const tp = (typeof performance !== 'undefined' ? performance : Date).now() - t0;
       this.M.tp += tp; this.M.tpMax = Math.max(this.M.tpMax, tp); this.M.steps++;
       this.note = u.note || null;

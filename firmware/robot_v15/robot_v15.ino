@@ -620,6 +620,86 @@ void safetyLayer(float &v, float &w) {
   if (sideL < 0.24) w -= 0.6; if (sideR < 0.24) w += 0.6;                     // бүйірден тым жақын
 }
 
+// ---------- 3 қорғау аймағы (роботтың шетінен): 1 — қауіп 15 см, 2 — сақтық 35 см, 3 — байқау 60 см ----------
+const float ZONE_D[3] = {0.15, 0.35, 0.60};
+int zoneNow = 0; float zoneDist = 9;
+void zoneStep() {
+  float m = 9; bool back = cmdL < 0 && cmdR < 0;
+  forLocalPts([&](float x, float y) { if (x > -0.05 || back) m = min(m, (float)hypot(x, y) - ROBOT_R); });
+  zoneDist = m; zoneNow = m < ZONE_D[0] ? 1 : m < ZONE_D[1] ? 2 : m < ZONE_D[2] ? 3 : 0;
+}
+
+// ---------- Кедергілерді анықтау: карта ұяшықтарын объектілерге біріктіру (0,2 м радиуста), PCA бойынша өлшемі ----------
+const int OW = 15, OWN = (2 * OW + 1) * (2 * OW + 1), MAXOBJ = 12;
+struct Obj { int id; float x, y, len, wid, ang, d; int c0, n; int8_t side; };
+Obj objs[MAXOBJ]; int nObj = 0, objSeq = 0;
+int16_t objCells[OWN]; uint8_t objLab[OWN];
+uint32_t objMs = 0;
+void detectObjects() {
+  int rcx = (int)floor((px + GO) / GS), rcy = (int)floor((py + GO) / GS);
+  memset(objLab, 0, sizeof objLab);
+  Obj prev[MAXOBJ]; int nPrev = nObj; memcpy(prev, objs, sizeof(Obj) * nObj); bool used[MAXOBJ] = {false};
+  nObj = 0; int nc = 0;
+  for (int j = -OW; j <= OW && nObj < MAXOBJ; j++) for (int i = -OW; i <= OW && nObj < MAXOBJ; i++) {
+    int cx = rcx + i, cy = rcy + j; if (cx < 0 || cy < 0 || cx >= GN || cy >= GN) continue;
+    int li = (j + OW) * (2 * OW + 1) + (i + OW); if (objLab[li] || grid[cy * GN + cx] < 3) continue;
+    int c0 = nc; objLab[li] = 1; objCells[nc++] = li;
+    for (int q = c0; q < nc; q++) {                                  // кеңдік бойынша іздеу (BFS)
+      int qi = objCells[q] % (2 * OW + 1) - OW, qj = objCells[q] / (2 * OW + 1) - OW;
+      for (int dj = -2; dj <= 2; dj++) for (int di = -2; di <= 2; di++) {
+        int ni = qi + di, nj = qj + dj; if (ni < -OW || nj < -OW || ni > OW || nj > OW) continue;
+        int nx = rcx + ni, ny = rcy + nj; if (nx < 0 || ny < 0 || nx >= GN || ny >= GN) continue;
+        int nl = (nj + OW) * (2 * OW + 1) + (ni + OW);
+        if (!objLab[nl] && grid[ny * GN + nx] >= 3) { objLab[nl] = 1; objCells[nc++] = nl; }
+      }
+    }
+    int n = nc - c0; if (n < 3) { nc = c0; continue; }               // жалғыз ұяшық — шу
+    float mx = 0, my = 0, dmin = 9;
+    for (int q = c0; q < nc; q++) { float wx = (rcx + objCells[q] % (2 * OW + 1) - OW + 0.5) * GS - GO, wy = (rcy + objCells[q] / (2 * OW + 1) - OW + 0.5) * GS - GO; mx += wx; my += wy; dmin = min(dmin, (float)hypot(wx - px, wy - py)); }
+    mx /= n; my /= n;
+    float cxx = 0, cyy = 0, cxy = 0;
+    for (int q = c0; q < nc; q++) { float dx = (rcx + objCells[q] % (2 * OW + 1) - OW + 0.5) * GS - GO - mx, dy = (rcy + objCells[q] / (2 * OW + 1) - OW + 0.5) * GS - GO - my; cxx += dx * dx; cyy += dy * dy; cxy += dx * dy; }
+    float pa = 0.5 * atan2(2 * cxy, cxx - cyy), pc = cos(pa), ps = sin(pa), l0 = 9, l1 = -9, q0 = 9, q1 = -9;
+    for (int q = c0; q < nc; q++) { float dx = (rcx + objCells[q] % (2 * OW + 1) - OW + 0.5) * GS - GO - mx, dy = (rcy + objCells[q] / (2 * OW + 1) - OW + 0.5) * GS - GO - my, l = dx * pc + dy * ps, w = -dx * ps + dy * pc; l0 = min(l0, l); l1 = max(l1, l); q0 = min(q0, w); q1 = max(q1, w); }
+    Obj &o = objs[nObj];
+    o.x = mx + (l0 + l1) / 2 * pc - (q0 + q1) / 2 * ps; o.y = my + (l0 + l1) / 2 * ps + (q0 + q1) / 2 * pc; o.ang = pa;
+    o.len = l1 - l0 + GS; o.wid = q1 - q0 + GS; o.d = max(0.0f, dmin - ROBOT_R - GS / 2); o.c0 = c0; o.n = n; o.side = 0; o.id = 0;
+    for (int k = 0; k < nPrev; k++) if (!used[k] && hypot(prev[k].x - o.x, prev[k].y - o.y) < 0.35) { used[k] = true; o.id = prev[k].id; o.side = prev[k].side; break; }   // есте сақтау
+    if (!o.id) { o.id = ++objSeq; event("obj_new", o.wid, o.len); }
+    nObj++;
+  }
+}
+inline void objCellXY(int li, float &x, float &y) { int rcx = (int)floor((px + GO) / GS), rcy = (int)floor((py + GO) / GS); x = (rcx + li % (2 * OW + 1) - OW + 0.5) * GS - GO; y = (rcy + li / (2 * OW + 1) - OW + 0.5) * GS - GO; }
+
+// ---------- Енін ескеріп айналып өту (VFH): жолды жапқан кедергінің жақын шетіне аралық мақсат ----------
+int bypId = 0; float subX = 0, subY = 0; bool subOk = false;
+bool bypass(float gx, float gy, float &sx, float &sy) {
+  float dg = hypot(gx - px, gy - py), ag = atan2(gy - py, gx - px), L = min(dg, 1.6f), inf = ROBOT_R + 0.15, ca = cos(ag), sa = sin(ag);
+  int bi = -1; float blo = 0, bhi = 0, brl = 0, brh = 0;
+  for (int k = 0; k < nObj; k++) {
+    Obj &o = objs[k]; if (o.d > L) continue;
+    bool block = false; float lo = 9, hi = -9, rl = 0, rh = 0;
+    for (int q = o.c0; q < o.c0 + o.n; q++) {
+      float x, y; objCellXY(objCells[q], x, y); float dx = x - px, dy = y - py, rr = hypot(dx, dy);
+      float along = dx * ca + dy * sa, across = -dx * sa + dy * ca;
+      if (along > 0 && along < L + 0.2 && fabs(across) < inf) block = true;
+      float phi = wrapA(atan2(dy, dx) - ag), del = asin(min(1.0f, inf / max(rr, inf)));
+      if (phi + del > hi) { hi = phi + del; rh = rr; } if (phi - del < lo) { lo = phi - del; rl = rr; }
+    }
+    if (block && (bi < 0 || o.d < objs[bi].d)) { bi = k; blo = lo; bhi = hi; brl = rl; brh = rh; }
+  }
+  if (bi < 0) { bypId = 0; return false; }
+  Obj &o = objs[bi]; float cL = fabs(bhi), cR = fabs(blo);
+  if (!o.side) o.side = cL <= cR ? 1 : -1;
+  else if ((o.side > 0 ? cL : cR) > 1.6 * (o.side > 0 ? cR : cL)) o.side = -o.side;   // гистерезис
+  float ang = ag + (o.side > 0 ? bhi : blo) + o.side * 0.08, dist = min(min(max(o.side > 0 ? brh : brl, 0.4f) + 0.1f, 1.6f), dg);
+  sx = px + dist * cos(ang); sy = py + dist * sin(ang); bypId = o.id; return true;
+}
+void ctrlStep(float gx, float gy, float &v, float &w) {           // таңдалған әдіс; VFH — кедергінің енін ескеретін аралық мақсатпен
+  if (algo == VFH) { subOk = bypass(gx, gy, subX, subY); if (subOk) { gx = subX; gy = subY; } } else { subOk = false; bypId = 0; }
+  if (algo == APF) ctrlAPF(gx, gy, v, w); else if (algo == VFH) ctrlVFH(gx, gy, v, w); else ctrlBug(gx, gy, v, w);
+}
+
 // ---------- Автоматты режим: 20 Гц ----------
 uint32_t ctrlMs = 0;
 void autoStep() {
@@ -636,7 +716,7 @@ void autoStep() {
   }
   if (millis() - autoT0 > 180000) { stopAuto("timeout"); return; }
   float v = 0, w = 0;
-  if (algo == APF) ctrlAPF(gx, gy, v, w); else if (algo == VFH) ctrlVFH(gx, gy, v, w); else ctrlBug(gx, gy, v, w);
+  ctrlStep(gx, gy, v, w);
   if (mode != AUTO) return;
   safetyLayer(v, w);                                                 // соқтығысудан қорғау қабаты
   driveVW(v, constrain(w, -2.0, 2.0));
@@ -681,7 +761,7 @@ void exploreStep() {
     if (!chooseExploreGoal()) { spinUntil = millis() + 1200; return; }    // бос бағыт жоқ: орнында бұрылып, қайта қарау
   }
   float v = 0, w = 0;
-  if (algo == APF) ctrlAPF(egx, egy, v, w); else if (algo == VFH) ctrlVFH(egx, egy, v, w); else ctrlBug(egx, egy, v, w);
+  ctrlStep(egx, egy, v, w);
   if (mode != EXPLORE) { mode = EXPLORE; }                           // Bug2 «жол жоқ» десе де, жаңа мақсат таңдаймыз
   safetyLayer(v, w);
   driveVW(v, constrain(w, -2.0, 2.0));
@@ -705,12 +785,10 @@ void buzStep() {
     return;
   }
   if (!cfg2.buz || !(cmdL || cmdR)) { buzOut(false); return; }        // тек қозғалыс кезінде
-  float d = min(rd(2), min(rd(1), rd(3)));
-  d = min(d, min(rd(0), rd(4)) + 0.05f);
-  if (cmdL < 0 && cmdR < 0 && rearD > 0) d = min(d, rearD);            // артқа жүргенде — артқы датчик
-  if (d < 0.12) { buzOut(true); return; }                              // өте жақын: үздіксіз
-  if (d > 0.40) { buzOut(false); return; }
-  uint32_t period = 70 + (uint32_t)((d - 0.12) / 0.28 * 530);          // жақындаған сайын жиі
+  if (zoneNow == 1) { buzOut(true); return; }                         // қауіп аймағы: үздіксіз
+  if (zoneNow != 2) { buzOut(false); return; }                         // байқау аймағында дыбыс жоқ
+  float d = zoneDist;
+  uint32_t period = 70 + (uint32_t)(constrain((d - ZONE_D[0]) / (ZONE_D[1] - ZONE_D[0]), 0.0f, 1.0f) * 530);   // сақтық: жақындаған сайын жиі
   if (buzOnNow) { if (now >= buzBeepUntil) buzOut(false); }
   else if (now >= buzNextMs) { buzOut(true); buzBeepUntil = now + 50; buzNextMs = now + period; }
 }
@@ -847,6 +925,16 @@ int buildTel(char* b, int n, bool full) {
     cmdL, cmdR, ledCode, Fx, Fy, algo == VFH && mode == AUTO ? ksOut : -1, algo == VFH && mode == AUTO ? ktOut : -1, bug.hits, bug.leaves,
     evN, evK.c_str(), evA, evB, seenCount * GS * GS, mode == EXPLORE ? (int)((exploreEnd - millis()) / 1000) : -1, tstN, tst[0], tst[1], tst[2], tst[3], speedPct, imuOk, cfg.link ? "wifi" : "ble",
     rearD, radarAng(), radD[0], radD[1], radD[2], radD[3], radD[4], radD[5], radD[6], radD[7], radD[8]);
+  if (k < n) {                                                               // қорғау аймағы, кедергілер (ең жақын 5), айналып өту
+    k += snprintf(b + k, n - k, ",\"zn\":%d,\"zd\":%.2f,\"byp\":%d,\"sg\":[%.2f,%.2f],\"ob\":[", zoneNow, min(zoneDist, 9.0f), bypId, subOk ? subX : 0, subOk ? subY : 0);
+    bool taken[MAXOBJ] = {false};
+    for (int c = 0; c < 5 && k < n; c++) {
+      int bi = -1; for (int q = 0; q < nObj; q++) if (!taken[q] && (bi < 0 || objs[q].d < objs[bi].d)) bi = q;
+      if (bi < 0 || objs[bi].d > 2.0) break; taken[bi] = true; Obj &o = objs[bi];
+      k += snprintf(b + k, n - k, "%s[%d,%.2f,%.2f,%.2f,%.2f,%.0f,%.2f]", c ? "," : "", o.id, o.x, o.y, o.len, o.wid, o.ang * RAD_TO_DEG, o.d);
+    }
+    if (k < n) k += snprintf(b + k, n - k, "]");
+  }
   if (full && k < n)
     k += snprintf(b + k, n - k,
       ",\"cfg\":{\"swapLR\":%d,\"invL\":%d,\"invR\":%d,\"gyroRev\":%d,\"guard\":%d,\"wheelR\":%.4f,\"slots\":%d,\"pwmMin\":%d,\"vReal\":%.2f,\"link\":%d,\"srvC\":%d,\"srvRev\":%d,\"radar\":%d,\"buz\":%d},"
@@ -1071,7 +1159,7 @@ void setupWifi() {
 uint32_t doneMs = 0;
 void ledStep() {
   char c = 'o';
-  if (mode == AUTO || mode == EXPLORE) c = corridorGap() < 0.15 ? 'r' : (algo == APF ? 'b' : algo == VFH ? 'g' : 'y');
+  if (mode == AUTO || mode == EXPLORE) c = zoneNow == 1 ? 'r' : (algo == APF ? 'b' : algo == VFH ? 'g' : 'y');
   else if (mode == DIST || mode == TURN || mode == PROBE) c = 'w';
   else if (millis() - guardMs < 600) c = 'r';
   else if (evK == "done" && millis() - doneMs < 3000) c = ((millis() / 250) % 2) ? (algo == APF ? 'b' : algo == VFH ? 'g' : 'y') : 'o';
@@ -1121,6 +1209,8 @@ void loop() {
   if (millis() - ctrlMs >= 50) {                                    // басқару циклі 20 Гц
     ctrlMs = millis();
     obstacleWatch();
+    zoneStep();
+    if (millis() - objMs >= 250) { objMs = millis(); detectObjects(); }
     if (mode == AUTO) autoStep();
     else if (mode == EXPLORE) exploreStep();
     else if (mode == DIST || mode == TURN) testStep();

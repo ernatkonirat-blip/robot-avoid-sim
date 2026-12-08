@@ -213,6 +213,14 @@ function obsPanel() {
   let free = 0; if (M) for (const c of M.cells) if (c) free++;
   $('lvArea').textContent = M ? fmt(free * M.gs * M.gs) + ' м²' : '–';
   $('lvNobs').textContent = S.obs.length;
+  if (d && Array.isArray(d.ob) && !S.viewRun) {                       // роботтың өзі анықтаған кедергілер (нөмірі есінде сақталады)
+    if (!d.ob.length) { $('lvObs').innerHTML = `<li><span>${t('lv_obs_none')}</span></li>`; return; }
+    $('lvObs').innerHTML = d.ob.map(([id, x, y, len, wid, , dd]) => {
+      let a = Math.atan2(y - d.y, x - d.x) * 180 / Math.PI - d.th; a = Math.round(((a + 540) % 360) - 180);
+      return `<li${d.byp === id ? ' style="color:var(--sig);font-weight:700"' : ''}><span>${esc(t('lv_obs_item', { i: id, d: dd, a: a > 0 ? '+' + a : String(a), w: wid, h: len }))}</span></li>`;
+    }).join('');
+    return;
+  }
   if (!S.obs.length) { $('lvObs').innerHTML = `<li><span>${t('lv_obs_none')}</span></li>`; return; }
   const rx = d ? d.x : 0, ry = d ? d.y : 0, th = d ? d.th : 0;
   const items = S.obs.map((o, i) => {
@@ -240,6 +248,7 @@ function onTel(d) {
   if (d.ev && d.ev.n !== S.evN) { if (S.evN >= 0 && d.ev.n > 0) { addLog(d.ev.k, d.ev.a, d.ev.b); onEvent(d.ev.k, d.ev.a, d.ev.b, d); } S.evN = d.ev.n; }
   if (d.tst && d.tst[0] !== S.tstN) { S.tstN = d.tst[0]; showTst(); }
   if ((d.mode === 'AUTO' || d.mode === 'MAP') && d.algo !== S.algo) { S.algo = d.algo; buildPar(); }
+  if (Array.isArray(d.ob) && (!S.obsMs || performance.now() - S.obsMs > 900)) { S.obsMs = performance.now(); obsPanel(); }
   syncCfg(d); render(); $('lvEmpty').hidden = true;
 }
 function showTst() {
@@ -420,7 +429,7 @@ function render() {
     g.globalAlpha = 1;
   }
   // анықталған кедергілер
-  if (R.obs.length && $('lvLObs').checked) {
+  if (R.obs.length && $('lvLObs').checked && !(R.tel && Array.isArray(R.tel.ob))) {   // робот өзі анықтаса — соның тізімі көрсетіледі
     g.strokeStyle = C['--ink']; g.lineWidth = 1.5; g.setLineDash([4, 3]); g.font = '700 12px Archivo, system-ui, sans-serif';
     R.obs.forEach((o, i) => {
       const x = sx(o.x0) - 3, y = sy(o.y1) - 3, w = (o.x1 - o.x0) * VS + 6, h = (o.y1 - o.y0) * VS + 6;
@@ -468,6 +477,30 @@ function render() {
       const a = th + d.ra * Math.PI / 180, ox = d.x + 0.11 * Math.cos(th), oy = d.y + 0.11 * Math.sin(th), k = RA.indexOf(d.ra), v = k >= 0 ? d.rb[k] : -1, L2 = (v > 0 ? Math.min(v, 4) : 1.2) * VS;
       g.strokeStyle = C['--sig']; g.lineWidth = 2; g.setLineDash([6, 5]); g.beginPath(); g.moveTo(sx(ox), sy(oy)); g.lineTo(sx(ox) + Math.cos(a) * L2, sy(oy) - Math.sin(a) * L2); g.stroke(); g.setLineDash([]);
     }
+  }
+  // 3 қорғау аймағы (роботтың шетінен 15 / 35 / 60 см) және робот анықтаған кедергілер
+  if (d.zn != null) {
+    const zc = [C['--bad'], C['--sig'], C['--ok']];
+    [0.15, 0.35, 0.60].forEach((z, i) => {
+      const on = d.zn === i + 1; g.strokeStyle = zc[i]; g.globalAlpha = on ? 0.95 : 0.35; g.lineWidth = on ? 2.5 : 1.2; g.setLineDash(i ? [6, 5] : []);
+      g.beginPath(); g.arc(sx(d.x), sy(d.y), (0.17 + z) * VS, 0, 7); g.stroke(); g.setLineDash([]); g.globalAlpha = 1;
+    });
+  }
+  if (Array.isArray(d.ob) && $('lvLObs').checked) {
+    g.font = '700 12px Archivo, system-ui, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
+    for (const [id, x, y, len, wid, ang] of d.ob) {
+      const by = d.byp === id;
+      g.save(); g.translate(sx(x), sy(y)); g.rotate(-ang * Math.PI / 180);
+      g.strokeStyle = by ? C['--sig'] : C['--ink']; g.globalAlpha = by ? 1 : 0.6; g.lineWidth = by ? 2.5 : 1.5; g.setLineDash(by ? [] : [4, 4]);
+      g.strokeRect(-len / 2 * VS, -wid / 2 * VS, len * VS, wid * VS); g.setLineDash([]); g.restore(); g.globalAlpha = 1;
+      const tx = `K${id} · ${fmt(len, 1)}×${fmt(wid, 1)} м`, ly = sy(y) - (Math.max(wid, 0.2) / 2 * VS + 14);
+      g.lineWidth = 4; g.strokeStyle = C['--floor']; g.strokeText(tx, sx(x), ly); g.fillStyle = by ? C['--sig'] : C['--ink']; g.fillText(tx, sx(x), ly);
+    }
+    g.textBaseline = 'alphabetic'; g.textAlign = 'left';
+  }
+  if (d.byp && d.sg) {
+    g.strokeStyle = C['--sig']; g.lineWidth = 2; g.setLineDash([3, 4]); g.beginPath(); g.moveTo(sx(d.x), sy(d.y)); g.lineTo(sx(d.sg[0]), sy(d.sg[1])); g.stroke(); g.setLineDash([]);
+    g.fillStyle = C['--sig']; g.save(); g.translate(sx(d.sg[0]), sy(d.sg[1])); g.rotate(Math.PI / 4); g.fillRect(-6, -6, 12, 12); g.restore();
   }
   // алгоритм күйі
   if ((d.mode === 'AUTO' || d.mode === 'MAP') && d.algo === 'apf' && d.f) { const k = 0.4 * VS, L2 = Math.hypot(d.f[0], d.f[1]) || 1; arrow(sx(d.x), sy(d.y), d.f[0] / L2 * k, -d.f[1] / L2 * k, C['--ink']); }

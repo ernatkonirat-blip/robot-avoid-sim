@@ -296,6 +296,34 @@ function draw(now = performance.now()) {
     g.strokeStyle = col['--sig']; g.lineWidth = 2; g.setLineDash([6, 5]); g.beginPath(); g.moveTo(X(p0.x), Y(p0.y)); g.lineTo(X(p0.x + Math.cos(p0.a) * d), Y(p0.y + Math.sin(p0.a) * d)); g.stroke(); g.setLineDash([]);
     if (st.cam === 'follow') fan(R.radar[k], sim.radD[k], R.cone, 0, true, ph.i >= 1 && ph.i <= 3);
   }
+  // 3 қорғау аймағы: роботтың шетінен 15 / 35 / 60 см
+  if ($('L_sonar').checked) {
+    const Z = NAV.ROBOT.zones, zc = [col['--bad'], col['--sig'], col['--ok']];
+    Z.forEach((z, i) => {
+      const on = sim.zone === i + 1;
+      g.strokeStyle = alpha(zc[i], on ? 0.95 : 0.35); g.lineWidth = on ? 2.5 : 1.2; g.setLineDash(i === 0 ? [] : [6, 5]);
+      g.beginPath(); g.arc(X(r.x), Y(r.y), (NAV.ROBOT.R * RK + z) * S, 0, 7); g.stroke(); g.setLineDash([]);
+      if (on) { g.fillStyle = alpha(zc[i], 0.07); g.fill(); }
+    });
+  }
+  // анықталған кедергілер: нөмірі, ені × ұзындығы; айналып өтетін аралық мақсат
+  if (showA && sim.objs) {
+    g.font = '700 12px Archivo, system-ui, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
+    const near = sim.objs.filter(o => o.d < 1.5).sort((p, q) => p.d - q.d).slice(0, 4);
+    for (const o of near) {
+      const by = sim.byp && sim.byp.id === o.id;
+      g.save(); g.translate(X(o.x), Y(o.y)); g.rotate(-o.ang);
+      g.strokeStyle = by ? col['--sig'] : alpha(col['--ink'], 0.55); g.lineWidth = by ? 2.5 : 1.5; g.setLineDash(by ? [] : [4, 4]);
+      g.strokeRect(-o.len / 2 * S, -o.wid / 2 * S, o.len * S, o.wid * S); g.setLineDash([]); g.restore();
+      const tx = `K${o.id} · ${fmt(o.len, 1)}×${fmt(o.wid, 1)} м`, ly = Y(o.y) - (Math.max(o.wid, 0.2) / 2 * S + 14);
+      g.lineWidth = 4; g.strokeStyle = col['--floor']; g.strokeText(tx, X(o.x), ly); g.fillStyle = by ? col['--sig'] : col['--ink']; g.fillText(tx, X(o.x), ly);
+    }
+    if (sim.sub) {
+      g.strokeStyle = col['--sig']; g.lineWidth = 2; g.setLineDash([3, 4]); g.beginPath(); g.moveTo(X(r.x), Y(r.y)); g.lineTo(X(sim.sub.x), Y(sim.sub.y)); g.lineTo(X(sim.goal.x), Y(sim.goal.y)); g.stroke(); g.setLineDash([]);
+      g.fillStyle = col['--sig']; g.save(); g.translate(X(sim.sub.x), Y(sim.sub.y)); g.rotate(Math.PI / 4); g.fillRect(-6, -6, 12, 12); g.restore();
+    }
+    g.textBaseline = 'alphabetic';
+  }
   if (showA) {
     if (algo === 'apf' && V.F) {
       const k = S * 0.55 / (st.cam === 'follow' ? 2 : 1), cx = X(r.x), cy = Y(r.y);
