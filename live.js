@@ -22,7 +22,7 @@ const LEDC = { o: '#3a3d42', b: '#3b82f6', g: '#22c55e', y: '#facc15', r: '#ef44
 const PAR = {
   apf: [['katt', 0.3, 2, 0.05], ['krep', 0.03, 0.6, 0.01], ['d0', 0.2, 1.0, 0.05], ['escape']],
   vfh: [['tau', 1, 8, 0.1], ['win', 0.8, 2.5, 0.1], ['smax', 6, 24, 1], ['safety', 0, 0.2, 0.01]],
-  bug: [['dw', 0.18, 0.45, 0.01], ['dhit', 0.25, 0.7, 0.01]]
+  bug: [['dw', 0.18, 0.45, 0.01], ['dhit', 0.25, 0.7, 0.01], ['tangent']]
 };
 
 const S = { tr: 'ble', conn: false, robot: false, tel: null, lastTel: 0, algo: 'apf', pick: 'goal', wps: [], trail: [], pts: [], evN: -1, tstN: -1, log: [], view: { cx: 1, cy: 0, half: 3 }, autoFit: true, spd: 50, md: 'goal', map: null, obs: [] };
@@ -271,7 +271,8 @@ function drawLog() {
   const E = D().lv_ev;
   $('lvLog').innerHTML = S.log.map(e => {
     const cls = ['done', 'wp', 'leave', 'esc_end', 'conn', 'saved', 'map_done', 'reconn'].includes(e.k) ? 'ok' : ['stuck', 'timeout', 'nopath', 'guard', 'disc'].includes(e.k) ? 'err' : ['lm', 'lost', 'retH', 'esc', 'obs'].includes(e.k) ? 'warn' : '';
-    const a2 = e.k === 'obs' ? { s: D().s_dir[Math.round(e.a)] || '', b: e.b } : { a: e.a, b: e.b };
+    const AN = ['APF', 'VFH+', S.tel && S.tel.par && S.tel.par.tangent === 0 ? 'Bug2' : 'TangentBug'];
+    const a2 = e.k === 'obs' ? { s: D().s_dir[Math.round(e.a)] || '', b: e.b } : e.k === 'start' ? { a: e.a, m: AN[Math.round(e.b)] || '' } : e.k === 'algo' ? { m: AN[Math.round(e.a)] || '' } : { a: e.a, b: e.b };
     return `<li><time style="width:auto">${e.tm}</time><span class="${cls}">${esc(fill(E[e.k] || e.k, a2))}</span></li>`;
   }).join('');
 }
@@ -634,7 +635,7 @@ function buildPar() {
   const vmax = S.tel && S.tel.par ? S.tel.par.vmax : 0.2;
   $('lvParams').innerHTML = `<h3 style="margin:0">${t('lv_params', { a: a === 'bug' ? 'Bug2' : a.toUpperCase() })}</h3>` +
     `<label class="rng"><span>${t('lv_vmax')}</span><output id="lpo_vmax">${vmax}</output><input type="range" id="lp_vmax" min="0.1" max="0.45" step="0.01" value="${vmax}"></label>` +
-    PAR[a].map(([k, mn, mx, st]) => k === 'escape'
+    PAR[a].map(([k, mn, mx, st]) => (k === 'escape' || k === 'tangent')
       ? `<label class="chk"><input type="checkbox" id="lp_${k}" ${P[k] ? 'checked' : ''}>${t(a + '_' + k)}</label>`
       : `<label class="rng"><span>${t(a + '_' + k)}</span><output id="lpo_${k}">${P[k]}</output><input type="range" id="lp_${k}" min="${mn}" max="${mx}" step="${st}" value="${P[k]}"></label>`).join('');
   for (const k of ['vmax'].concat(PAR[a].map(p => p[0]))) {

@@ -5,7 +5,7 @@ const ALG = { apf: { name: 'APF', c: '--apf' }, vfh: { name: 'VFH', c: '--vfh' }
 const PARAMS = {
   apf: [['katt', 0.3, 2, 0.05], ['krep', 0.03, 0.6, 0.01], ['d0', 0.2, 1.0, 0.05], ['escape']],
   vfh: [['tau', 1, 8, 0.1], ['win', 0.8, 2.5, 0.1], ['smax', 6, 24, 1], ['safety', 0, 0.2, 0.01]],
-  bug: [['dw', 0.18, 0.45, 0.01], ['dhit', 0.25, 0.7, 0.01]]
+  bug: [['dw', 0.18, 0.45, 0.01], ['dhit', 0.25, 0.7, 0.01], ['tangent']]
 };
 let lang = 'kk';
 try { const l = localStorage.getItem('v15lang'); if (l === 'ru' || l === 'kk') lang = l; } catch (e) {}
@@ -50,7 +50,7 @@ $('langSeg').addEventListener('click', e => {
 /* ===== параметрлер ===== */
 function buildParams() {
   const box = $('params'), a = st.algo, P = st.p[a];
-  box.innerHTML = `<h3 style="margin:0">${t('params_h', { a: ALG[a].name })}</h3>` + PARAMS[a].map(([k, mn, mx, s]) => k === 'escape'
+  box.innerHTML = `<h3 style="margin:0">${t('params_h', { a: ALG[a].name })}</h3>` + PARAMS[a].map(([k, mn, mx, s]) => (k === 'escape' || k === 'tangent')
     ? `<label class="chk"><input type="checkbox" id="q_${k}" ${P[k] ? 'checked' : ''}>${t(a + '_' + k)}</label>`
     : `<label class="rng"><span>${t(a + '_' + k)}</span><output id="qo_${k}">${P[k]}</output><input type="range" id="q_${k}" min="${mn}" max="${mx}" step="${s}" value="${P[k]}"></label>`).join('');
   for (const [k] of PARAMS[a]) {

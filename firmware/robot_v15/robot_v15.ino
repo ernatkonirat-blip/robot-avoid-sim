@@ -89,13 +89,14 @@ struct Cfg2 {                    // жаңа баптаулар бөлек са�
   uint8_t buz = 1;               // 0 — зуммер өшік
 };
 Cfg cfg; Par par; Cfg2 cfg2;
+uint8_t parTangent = 1;           // Bug: 1 — TangentBug (жақсартылған), 0 — классикалық Bug2 (NVS-те бөлек кілтпен)
 Preferences prefs;
 String staSsid = "", staPass = "";
 String robotId;
 
 void saveAll() {
   prefs.begin("v15", false);
-  prefs.putBytes("cfg", &cfg, sizeof cfg); prefs.putBytes("par", &par, sizeof par); prefs.putBytes("cfg2", &cfg2, sizeof cfg2);
+  prefs.putBytes("cfg", &cfg, sizeof cfg); prefs.putBytes("par", &par, sizeof par); prefs.putBytes("cfg2", &cfg2, sizeof cfg2); prefs.putUChar("tg", parTangent);
   prefs.putString("ss", staSsid); prefs.putString("sp", staPass);
   prefs.end();
 }
@@ -104,6 +105,7 @@ void loadAll() {
   if (prefs.getBytesLength("cfg") == sizeof cfg) prefs.getBytes("cfg", &cfg, sizeof cfg);
   if (prefs.getBytesLength("par") == sizeof par) prefs.getBytes("par", &par, sizeof par);
   if (prefs.getBytesLength("cfg2") == sizeof cfg2) prefs.getBytes("cfg2", &cfg2, sizeof cfg2);
+  parTangent = prefs.getUChar("tg", 1);
   staSsid = prefs.getString("ss", ""); staPass = prefs.getString("sp", "");
   prefs.end();
 }
@@ -414,7 +416,7 @@ float Ffx = 0, Ffy = 0; bool Fhas = false; int turnSign = 0; bool lmFlag = false
 struct { bool on = false; int sign = 1; float dTrap = 0; uint32_t t0 = 0; } esc;
 float FaX, FaY, FrX, FrY, Fx, Fy;                   // телеметрияға
 int prevK = -1, ksOut = -1, ktOut = -1;              // VFH
-struct { bool follow = false; float m0x, m0y, hx, hy, dHit, travelled; int hits, leaves, retries; float lostT; float sPrev; bool hasPrev; } bug;
+struct { bool follow = false; float m0x, m0y, hx, hy, dHit, travelled; int hits, leaves, retries; float lostT; float sPrev; bool hasPrev; float hMin = 1e9, dFol = 1e9; uint32_t hT = 0; } bug;
 float hist[72];
 const int POSEN = 80; float poseX[POSEN], poseY[POSEN]; int poseI = 0, poseCnt = 0; uint32_t poseMs = 0;   // 4 с, 50 мс сайын
 const int STKN = 30; float stkX[STKN], stkY[STKN]; int stkI = 0, stkCnt = 0; uint32_t stkMs = 0;      // 15 с, 0,5 с сайын
@@ -424,13 +426,13 @@ float wrapA(float a) { while (a > PI) a -= 2 * PI; while (a < -PI) a += 2 * PI; 
 extern bool egOk;
 void resetSegment() {
   Fhas = false; turnSign = 0; lmFlag = false; esc.on = false; prevK = -1;
-  bug.follow = false; bug.m0x = px; bug.m0y = py; bug.travelled = 0; bug.lostT = 0; bug.retries = 0;
+  bug.follow = false; bug.m0x = px; bug.m0y = py; bug.travelled = 0; bug.lostT = 0; bug.retries = 0; bug.hMin = 1e9; bug.dFol = 1e9; bug.hT = millis();
   poseCnt = 0; stkCnt = 0;
 }
 void startAuto() {
   if (nwp == 0) return;
   iwp = 0; mode = AUTO; autoT0 = millis(); bug.hits = bug.leaves = 0; resetSegment();
-  event("start", nwp);
+  event("start", nwp, algo);                                                // b: таңдалған әдіс (0 APF, 1 VFH, 2 Bug)
 }
 void stopAuto(const char* why) { if (mode == EXPLORE) { egOk = false; return; } stopAll(); mode = MANUAL; event(why, iwp); }
 
@@ -540,6 +542,8 @@ void ctrlVFH(float gx, float gy, float &v, float &w) {
 
 // ---------- Bug2 ----------
 const char* bugSt = "GOAL";
+bool bypass(float gx, float gy, float &sx, float &sy, bool heur = false, float *hOut = nullptr);   // төменде анықталған
+extern int bypId; extern float subX, subY; extern bool subOk;
 // Робот құрған картада a бағыты бойынша L қашықтыққа дейін кедергі жоқ па (ені ±0,15 м)
 bool gridClear(float a, float L) {
   float ca = cos(a), sa = sin(a);
@@ -553,6 +557,23 @@ void ctrlBug(float gx, float gy, float &v, float &w) {
   float th = theta(), dg = hypot(gx - px, gy - py), ag = atan2(gy - py, gx - px);
   float R0 = rd(0), R1 = rd(1), R2 = rd(2), R3 = rd(3);
   float ahead = min(R2, min(R1, R3) * 1.45f);
+  // ---------- TangentBug (жақсартылған): радар көрген кедергі шетіне қысқа жол, тұзақта шекара бойымен ----------
+  if (parTangent && !bug.follow) {
+    float ox, oy, h = 0; bool blk = bypass(gx, gy, ox, oy, true, &h);
+    subOk = blk; subX = ox; subY = oy;
+    if (!blk) bug.hMin = 1e9;
+    else if (h < bug.hMin - 0.03) { bug.hMin = h; bug.hT = millis(); }
+    else if (millis() - bug.hT > 1500) {                                     // эвристика азаймай қалды — шекара бойымен жүру
+      bug.follow = true; bug.hx = px; bug.hy = py; bug.dHit = dg; bug.dFol = min(bug.dFol, dg); bug.travelled = 0; bug.hits++; bug.lostT = 0; bug.hasPrev = false; subOk = false;
+      event("hit", bug.hits);
+    }
+    if (!bug.follow) {
+      float tx = blk ? ox : gx, ty = blk ? oy : gy, e = wrapA(atan2(ty - py, tx - px) - th), front = min(R2, min(R1, R3) * 1.1f);
+      v = par.vmax * max(0.0f, cosf(e)) * constrain((front - 0.1) / 0.5, 0.15, 1.0); if (fabs(e) > 1.0) v = 0;
+      w = 3.0 * e; bugSt = blk ? "TANGENT" : "GOAL"; return;
+    }
+  }
+  if (!parTangent) subOk = false;
   if (!bug.follow) {
     float e = wrapA(ag - th);
     if (ahead < par.dhit && fabs(e) < 0.6) {
@@ -569,7 +590,14 @@ void ctrlBug(float gx, float gy, float &v, float &w) {
   bool crossed = bug.hasPrev && ((sLine > 0) != (bug.sPrev > 0));            // m-сызықты кесіп өтті
   bug.sPrev = sLine; bug.hasPrev = true;
   bug.travelled += fabs(vLin) * 0.05;
-  if (bug.travelled > 0.4 && (dLine < 0.12 || crossed) && dg < bug.dHit - 0.15) {
+  if (parTangent) {                                                          // TangentBug шығу шарты: d_reach = d_g − L_бос < d_followed
+    bug.dFol = min(bug.dFol, dg);
+    float Lf = 0; for (float L = 0.3; L <= min(dg, 1.5f) + 1e-4; L += 0.1) { if (gridClear(ag, L)) Lf = L; else break; }
+    if (bug.travelled > 0.3 && Lf >= min(dg, 0.6f) && dg - Lf < bug.dFol - 0.1) {
+      bug.follow = false; bug.hMin = 1e9; bug.leaves++; event("leave", bug.leaves);
+      v = 0; w = 3 * wrapA(ag - th); bugSt = "LEAVE"; return;
+    }
+  } else if (bug.travelled > 0.4 && (dLine < 0.12 || crossed) && dg < bug.dHit - 0.15) {
     if (gridClear(ag, min(dg, par.dhit + 0.4f))) {                            // робот құрған карта бойынша мақсат бағыты бос
       bug.follow = false; bug.leaves++; event("leave", bug.leaves);
       v = 0; w = 3 * wrapA(ag - th); bugSt = "LEAVE"; return;
@@ -690,7 +718,7 @@ inline void objCellXY(int li, float &x, float &y) { int rcx = (int)floor((px + G
 
 // ---------- Енін ескеріп айналып өту (VFH): жолды жапқан кедергінің жақын шетіне аралық мақсат ----------
 int bypId = 0; float subX = 0, subY = 0; bool subOk = false;
-bool bypass(float gx, float gy, float &sx, float &sy) {
+bool bypass(float gx, float gy, float &sx, float &sy, bool heur, float *hOut) {   // heur: TangentBug эвристикасы d(x,O) + d(O,g)
   float dg = hypot(gx - px, gy - py), ag = atan2(gy - py, gx - px), L = min(dg, 1.6f), inf = ROBOT_R + 0.15, ca = cos(ag), sa = sin(ag);
   int bi = -1; float blo = 0, bhi = 0, brl = 0, brh = 0;
   for (int k = 0; k < nObj; k++) {
@@ -706,11 +734,15 @@ bool bypass(float gx, float gy, float &sx, float &sy) {
     if (block && (bi < 0 || o.d < objs[bi].d)) { bi = k; blo = lo; bhi = hi; brl = rl; brh = rh; }
   }
   if (bi < 0) { bypId = 0; return false; }
-  Obj &o = objs[bi]; float cL = fabs(bhi), cR = fabs(blo);
+  Obj &o = objs[bi];
+  auto pt = [&](int sd, float &x, float &y) { float a = ag + (sd > 0 ? bhi : blo) + sd * 0.08, d = min(min(max(sd > 0 ? brh : brl, 0.4f) + 0.1f, 1.6f), dg); x = px + d * cos(a); y = py + d * sin(a); return d; };
+  float lx, ly, rx, ry, dl = pt(1, lx, ly), dr = pt(-1, rx, ry);
+  float cL = heur ? dl + hypot(gx - lx, gy - ly) : fabs(bhi), cR = heur ? dr + hypot(gx - rx, gy - ry) : fabs(blo);
   if (!o.side) o.side = cL <= cR ? 1 : -1;
-  else if ((o.side > 0 ? cL : cR) > 1.6 * (o.side > 0 ? cR : cL)) o.side = -o.side;   // гистерезис
-  float ang = ag + (o.side > 0 ? bhi : blo) + o.side * 0.08, dist = min(min(max(o.side > 0 ? brh : brl, 0.4f) + 0.1f, 1.6f), dg);
-  sx = px + dist * cos(ang); sy = py + dist * sin(ang); bypId = o.id; return true;
+  else if ((o.side > 0 ? cL : cR) > (heur ? 1.15f : 1.6f) * (o.side > 0 ? cR : cL)) o.side = -o.side;   // гистерезис
+  sx = o.side > 0 ? lx : rx; sy = o.side > 0 ? ly : ry; if (hOut) *hOut = o.side > 0 ? cL : cR;
+  if (hOut && !heur) *hOut = hypot(sx - px, sy - py) + hypot(gx - sx, gy - sy);
+  bypId = o.id; return true;
 }
 float tpUs = 0;                                                   // алгоритмнің бір қадамының орташа уақыты, мкс (t_p, C_CPU)
 void ctrlStep(float gx, float gy, float &v, float &w) {           // таңдалған әдіс; VFH — кедергінің енін ескеретін аралық мақсатпен
@@ -883,7 +915,8 @@ void handleCmd(const char* j) {
     if (!strcmp(a, "f")) startDist(1.0); else if (!strcmp(a, "g")) startTurn(90); else if (!strcmp(a, "h")) startTurn(-90);
     else if (!strcmp(a, "r")) { resetPose(); event("reset"); } else if (!strcmp(a, "c")) { calibrateGyro(); event("calib"); }
   } else if (!strcmp(c, "algo") && jstr(j, "a", a, sizeof a)) {
-    algo = !strcmp(a, "vfh") ? VFH : !strcmp(a, "bug") ? BUG : APF; if (mode == AUTO) resetSegment();
+    Algo na = !strcmp(a, "vfh") ? VFH : !strcmp(a, "bug") ? BUG : APF;
+    if (na != algo) { algo = na; if (mode == AUTO || mode == EXPLORE) { resetSegment(); event("algo", algo); } }
   } else if (!strcmp(c, "probe") && jstr(j, "k", a, sizeof a)) {
     if (mode == MANUAL) startProbe(a[0]);
   } else if (!strcmp(c, "explore")) {
@@ -910,7 +943,7 @@ void handleCmd(const char* j) {
     if (!strcmp(a, "vmax")) par.vmax = v; else if (!strcmp(a, "katt")) par.katt = v; else if (!strcmp(a, "krep")) par.krep = v;
     else if (!strcmp(a, "d0")) par.d0 = v; else if (!strcmp(a, "escape")) par.escape = v != 0; else if (!strcmp(a, "tau")) par.tau = v;
     else if (!strcmp(a, "win")) par.win = v; else if (!strcmp(a, "smax")) par.smax = (int)v; else if (!strcmp(a, "safety")) par.safety = v;
-    else if (!strcmp(a, "dw")) par.dw = v; else if (!strcmp(a, "dhit")) par.dhit = v;
+    else if (!strcmp(a, "dw")) par.dw = v; else if (!strcmp(a, "dhit")) par.dhit = v; else if (!strcmp(a, "tangent")) parTangent = v != 0;
     saveAll();
   } else if (!strcmp(c, "srv")) {                       // {"c":"srv","a":30} — радарды ұстау, «a» жоқ болса — сканер
     radarHold(jnum(j, "a", v) ? (int)v : -999);
@@ -961,9 +994,9 @@ int buildTel(char* b, int n, bool full) {
   if (full && k < n)
     k += snprintf(b + k, n - k,
       ",\"cfg\":{\"swapLR\":%d,\"invL\":%d,\"invR\":%d,\"gyroRev\":%d,\"guard\":%d,\"wheelR\":%.4f,\"slots\":%d,\"pwmMin\":%d,\"vReal\":%.2f,\"link\":%d,\"srvC\":%d,\"srvRev\":%d,\"radar\":%d,\"buz\":%d},"
-      "\"par\":{\"vmax\":%.2f,\"katt\":%.2f,\"krep\":%.2f,\"d0\":%.2f,\"escape\":%d,\"tau\":%.1f,\"win\":%.1f,\"smax\":%d,\"safety\":%.2f,\"dw\":%.2f,\"dhit\":%.2f}",
+      "\"par\":{\"vmax\":%.2f,\"katt\":%.2f,\"krep\":%.2f,\"d0\":%.2f,\"escape\":%d,\"tau\":%.1f,\"win\":%.1f,\"smax\":%d,\"safety\":%.2f,\"dw\":%.2f,\"dhit\":%.2f,\"tangent\":%d}",
       cfg.swapLR, cfg.invL, cfg.invR, cfg.gyroRev, cfg.guard, cfg.wheelR, cfg.slots, cfg.pwmMin, cfg.vReal, cfg.link, cfg2.srvC, cfg2.srvRev, cfg2.radar, cfg2.buz,
-      par.vmax, par.katt, par.krep, par.d0, par.escape, par.tau, par.win, par.smax, par.safety, par.dw, par.dhit);
+      par.vmax, par.katt, par.krep, par.d0, par.escape, par.tau, par.win, par.smax, par.safety, par.dw, par.dhit, parTangent);
 #if USE_WIFI
   if (cfg.link && k < n)
     k += snprintf(b + k, n - k, ",\"net\":\"%s\",\"ip\":\"%s\",\"mq\":%d,\"rs\":%d",

@@ -121,7 +121,7 @@ const NAV = (() => {
   const DEFAULTS = {
     apf: { katt: 1.0, krep: 0.15, d0: 0.4, escape: false },
     vfh: { tau: 3.0, win: 1.4, smax: 16, safety: 0.08 },
-    bug: { dw: 0.25, dhit: 0.4 },
+    bug: { dw: 0.25, dhit: 0.4, tangent: true },   // tangent: TangentBug (Kamon, Rimon, Rivlin, 1998) — жақсартылған нұсқа
     common: { vmax: 0.4, noise: 0.015, moverSpeed: 1.0 }
   };
 
@@ -242,7 +242,7 @@ const NAV = (() => {
       this.grid = new Uint8Array(this.gw * this.gh); this.seen = new Uint8Array(this.gw * this.gh); this.prevK = null;
       this.ref = refGrid(this.cfg.map, this.static, this.gs, this.gw, this.gh);
       if (a === 'bug') {
-        this.bs = { mode: 'GOAL', m0: { x: this.rb.x, y: this.rb.y }, hit: null, dHit: 0, travelled: 0, retries: 0, hits: [], leaves: [], lostT: 0 };
+        this.bs = { mode: 'GOAL', m0: { x: this.rb.x, y: this.rb.y }, hit: null, dHit: 0, travelled: 0, retries: 0, hits: [], leaves: [], lostT: 0, hMin: Infinity, hT: 0 };
       }
       if (a === 'apf') this.esc = { until: -1, sign: 1, n: 0 };
     }
@@ -377,7 +377,7 @@ const NAV = (() => {
       this.objs = out;
     }
     /* ---------- Енін ескеріп айналып өту: жолды жапқан кедергінің шетіне аралық мақсат қою ---------- */
-    bypass(g) {
+    bypass(g, heur) {   // heur: TangentBug эвристикасы — шет нүктесі O бойынша d(x,O) + d(O,g) ең аз жақ
       const r = this.rb, dg = hyp(g.x - r.x, g.y - r.y), ag = Math.atan2(g.y - r.y, g.x - r.x), L = Math.min(dg, 1.6), inf = ROBOT.R + ROBOT.clear;
       let best = null;
       for (const o of this.objs) {
@@ -395,14 +395,18 @@ const NAV = (() => {
       if (!best) { this.byp = null; return null; }
       const { o, lo, hi, rLo, rHi } = best;
       let side = o.side || 0;
-      const cL = Math.abs(hi), cR = Math.abs(lo);
+      const ptOf = sd => { const a = ag + (sd > 0 ? hi : lo) + sd * 0.08, d = Math.min(Math.max(sd > 0 ? rHi : rLo, 0.4) + 0.1, 1.6, dg); return { x: r.x + d * Math.cos(a), y: r.y + d * Math.sin(a), d }; };
+      const hOf = q => q.d + hyp(g.x - q.x, g.y - q.y);
+      const cL = heur ? hOf(ptOf(1)) : Math.abs(hi), cR = heur ? hOf(ptOf(-1)) : Math.abs(lo);
       if (!side) side = cL <= cR ? 1 : -1;
-      else if ((side > 0 ? cL : cR) > 1.6 * (side > 0 ? cR : cL)) side = -side;   // гистерезис: тек айқын тиімді болса ауыстыру
+      else if ((side > 0 ? cL : cR) > (heur ? 1.15 : 1.6) * (side > 0 ? cR : cL)) side = -side;   // гистерезис: тек айқын тиімді болса ауыстыру
       o.side = side;
       const prevO = this.objs.find(q => q.id === o.id); if (prevO) prevO.side = side;
       const ang = ag + (side > 0 ? hi : lo) + side * 0.08, dist = Math.min(Math.max(side > 0 ? rHi : rLo, 0.4) + 0.1, 1.6, dg);
       this.byp = { id: o.id, side, w: o.w };
-      return { x: r.x + dist * Math.cos(ang), y: r.y + dist * Math.sin(ang) };
+      const P = { x: r.x + dist * Math.cos(ang), y: r.y + dist * Math.sin(ang) };
+      P.h = dist + hyp(g.x - P.x, g.y - P.y);
+      return P;
     }
     frontClear() {   // алдыңғы «дәліздегі» (ені 2 × 0,18 м) ең жақын нүктеге дейін, датчиктен есептегенде
       let m = ROBOT.range;
@@ -530,6 +534,23 @@ const NAV = (() => {
       const dg = hyp(g.x - r.x, g.y - r.y), ag = Math.atan2(g.y - r.y, g.x - r.x);
       const front = Math.min(R[2], R[1] * 1.1, R[3] * 1.1);
       const ahead = Math.min(R[2], R[1] * 1.45, R[3] * 1.45); // мақсат бағытындағы кедергі
+      if (!p.tangent || b.mode !== 'GOAL') this.sub = null;
+      // ---------- TangentBug (жақсартылған): радар көрген кедергінің шетіне қысқа жол, тұзақта шекара бойымен ----------
+      if (p.tangent && b.mode === 'GOAL') {
+        const O = this.bypass(g, true); this.sub = O;
+        if (!O) b.hMin = Infinity;
+        else if (O.h < b.hMin - 0.03) { b.hMin = O.h; b.hT = this.t; }
+        else if (this.t - b.hT > 1.5) {                 // эвристика азаюын тоқтатты — жергілікті минимум: шекара бойымен жүру
+          b.mode = 'FOLLOW'; b.hit = { x: r.x, y: r.y }; b.dHit = dg; b.dFol = Math.min(b.dFol ?? Infinity, dg); b.travelled = 0; b.sPrev = null; b.hits.push(b.hit); this.sub = null;
+          this.log('bug_hit', { i: b.hits.length, x: r.x, y: r.y }, 'info');
+        }
+        if (b.mode === 'GOAL') {
+          const T = O || g, e = wrap(Math.atan2(T.y - r.y, T.x - r.x) - r.th);
+          let v = this.c.vmax * Math.max(0, Math.cos(e)) * clamp((front - 0.1) / 0.5, 0.15, 1);
+          if (Math.abs(e) > 1.0) v = 0;
+          return { v, w: 3.0 * e, note: { k: 'n_bug_goal', a: {} } };
+        }
+      }
       if (b.mode === 'GOAL') {
         // мақсат бағытындағы кедергіні тексеру
         const e = wrap(ag - r.th);
@@ -548,7 +569,15 @@ const NAV = (() => {
       const crossed = b.sPrev != null && Math.sign(sLine) !== Math.sign(b.sPrev);   // m-сызықты кесіп өтті
       b.sPrev = sLine;
       b.travelled += Math.abs(r.v) * this.dt;
-      if (b.travelled > 0.4 && (dLine < 0.12 || crossed) && dg < b.dHit - 0.15) {
+      if (p.tangent) {                                    // TangentBug шығу шарты: d_reach < d_followed
+        b.dFol = Math.min(b.dFol ?? dg, dg);              // d_followed: шекара бойымен мақсатқа ең жақын болған қашықтық (есте сақталады)
+        let Lf = 0; for (let L = 0.3; L <= Math.min(dg, 1.5) + 1e-6; L += 0.1) { if (this.gridClear(ag, L)) Lf = L; else break; }
+        if (b.travelled > 0.3 && Lf >= Math.min(dg, 0.6) && dg - Lf < b.dFol - 0.1) {   // d_reach = d_g − бос қашықтық
+          b.mode = 'GOAL'; b.hMin = Infinity; b.leaves.push({ x: r.x, y: r.y });
+          this.log('bug_leave', { i: b.leaves.length }, 'ok');
+          return { v: 0, w: 3 * wrap(ag - r.th), note: { k: 'n_bug_leave', a: {} } };
+        }
+      } else if (b.travelled > 0.4 && (dLine < 0.12 || crossed) && dg < b.dHit - 0.15) {
         // m-сызыққа жетті, мақсатқа жақынырақ: мақсат бағыты бос па? (робот құрған карта бойынша)
         if (this.gridClear(ag, Math.min(dg, p.dhit + 0.4))) {
           b.mode = 'GOAL'; b.leaves.push({ x: r.x, y: r.y });
@@ -678,7 +707,7 @@ const NAV = (() => {
       if (best < -1e8) return false;
       const e = this.ex; e.g = { x: bx, y: by }; e.t0 = this.t; e.n++;
       this.goal = { x: bx, y: by }; this.Ff = null; this.prevK = null; this.lmFlag = false; if (this.esc) this.esc.on = false;
-      if (this.bs) Object.assign(this.bs, { mode: 'GOAL', m0: { x: r.x, y: r.y }, hit: null, dHit: 0, travelled: 0, retries: 0, lostT: 0 });
+      if (this.bs) Object.assign(this.bs, { mode: 'GOAL', m0: { x: r.x, y: r.y }, hit: null, dHit: 0, travelled: 0, retries: 0, lostT: 0, hMin: Infinity, hT: this.t });
       e.last = [];
       return true;
     }
