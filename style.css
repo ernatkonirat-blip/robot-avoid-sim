@@ -192,3 +192,9 @@ details.panel summary{cursor:pointer;min-height:32px;display:flex;align-items:ce
 #lvRuns td.acts{white-space:nowrap;text-align:right}
 #lvRuns tr.on td{background:color-mix(in srgb,var(--sig) 14%,transparent)}
 #lvWz .row>button{flex:1 1 auto;justify-content:center}
+/* сценарийлер */
+.scn{border:1px solid var(--line);border-radius:12px;padding:10px 12px;background:var(--pan)}
+.scn.on{border-color:var(--sig);box-shadow:0 0 0 2px color-mix(in srgb,var(--sig) 25%,transparent)}
+.scn p{margin:6px 0 0;font-size:14px;line-height:1.45}
+.scn .lbl{color:var(--mut);font-weight:600}
+.scn .hrow{display:flex;justify-content:space-between;align-items:center;gap:8px}

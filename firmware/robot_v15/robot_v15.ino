@@ -398,6 +398,9 @@ char probeK = 0; uint32_t probeT0 = 0; long probeL0, probeR0; float probeY0;
 uint32_t exploreEnd = 0;
 Mode mode = MANUAL;
 enum Algo { APF, VFH, BUG };
+enum Sit { S_FREE, S_SMALL, S_WALL, S_GAP, S_GAPX, S_TRAP, S_MOVE };      // робот анықтаған жағдай (situation())
+const char* SIT_NAME[] = {"free", "small", "wall", "gap", "gapX", "trap", "move"};
+Sit sit = S_FREE; float sitGap = -1, sitD0 = -1, sitSafety = -1;
 Algo algo = APF;
 int speedPct = 50;
 uint32_t lastCmdMs = 0, guardMs = 0;
@@ -444,13 +447,14 @@ void ctrlAPF(float gx, float gy, float &v, float &w) {
   // Ge & Cui (2000) түзетуі (GNRON): тебілу ρ̂_g^n көбейткішімен әлсірейді, екінші құраушы мақсатқа тартады; ρ̂_g = min(d_g / 1 м, 1), n = 2
   const float RG = 1.0, NG = 2; float rg = min(dg / RG, 1.0f), fg = powf(rg, NG), fg2 = dg < RG ? NG / 2 * powf(rg, NG - 1) / RG : 0;
   float gux = dx / max(dg, 1e-3f), guy = dy / max(dg, 1e-3f);
-  float rad = par.d0 + ROBOT_R;
+  float D0 = sitD0 > 0 ? sitD0 : par.d0;                         // тар өткелде әсер радиусы кішірейеді
+  float rad = D0 + ROBOT_R;
   int c0 = (int)floor((px - rad + GO) / GS), c1 = (int)floor((px + rad + GO) / GS), r0 = (int)floor((py - rad + GO) / GS), r1 = (int)floor((py + rad + GO) / GS);
   for (int cy = max(0, r0); cy <= min(GN - 1, r1); cy++) for (int cx = max(0, c0); cx <= min(GN - 1, c1); cx++) {
     int c = grid[cy * GN + cx]; if (c < 3) continue;
     float ox = (cx + 0.5) * GS - GO, oy = (cy + 0.5) * GS - GO, dc = hypot(px - ox, py - oy);
-    float d = max(dc - ROBOT_R, 0.04f); if (d >= par.d0 || dc < 1e-3) continue;
-    float q = par.krep * (c / 15.0) * GS, mag = q * (1 / d - 1 / par.d0) / (d * d) * fg, mag2 = q * (1 / d - 1 / par.d0) * (1 / d - 1 / par.d0) * fg2;   // Хатиб + Ge & Cui
+    float d = max(dc - ROBOT_R, 0.04f); if (d >= D0 || dc < 1e-3) continue;
+    float q = par.krep * (c / 15.0) * GS, mag = q * (1 / d - 1 / D0) / (d * d) * fg, mag2 = q * (1 / d - 1 / D0) * (1 / d - 1 / D0) * fg2;   // Хатиб + Ge & Cui
     FrX += mag * (px - ox) / dc + mag2 * gux; FrY += mag * (py - oy) / dc + mag2 * guy;
   }
   float fx = FaX + FrX, fy = FaY + FrY;
@@ -462,7 +466,8 @@ void ctrlAPF(float gx, float gy, float &v, float &w) {
   if (trapped && !lmFlag) { lmFlag = true; event("lm"); }
   if (!trapped) lmFlag = false;
   float frm = hypot(FrX, FrY);
-  if (par.escape && trapped && !esc.on) { esc.on = true; esc.dTrap = dg; esc.t0 = millis(); esc.sign = (FrX * dy - FrY * dx) >= 0 ? 1 : -1; event("esc"); }
+  if ((par.escape || sit == S_TRAP) && trapped && !esc.on) {   // U-тұзақ анықталса — қашу режимі әрқашан
+    esc.on = true; esc.dTrap = dg; esc.t0 = millis(); esc.sign = (FrX * dy - FrY * dx) >= 0 ? 1 : -1; event("esc"); }
   if (esc.on) {
     float nx = frm > 1e-3 ? FrX / frm : -dx / dg, ny = frm > 1e-3 ? FrY / frm : -dy / dg, k = constrain((frm - 0.5) * 1.5, -0.7, 0.7);
     fx = esc.sign * -ny + nx * k; fy = esc.sign * nx + ny * k;
@@ -487,7 +492,7 @@ void ctrlVFH(float gx, float gy, float &v, float &w) {
     float x = (cx + 0.5) * GS - GO - px, y = (cy + 0.5) * GS - GO - py, d = hypot(x, y);
     if (d > ws || d < 0.05 || d > dgoal + 0.25) continue;
     float m = (c / 15.0) * (c / 15.0) * (1 - d / ws);                 // m = c²(a − b·d)
-    float beta = atan2(y, x), gam = asin(min(1.0f, (ROBOT_R + par.safety) / d));   // VFH+ кеңейту
+    float beta = atan2(y, x), gam = asin(min(1.0f, (ROBOT_R + (sitSafety > 0 ? sitSafety : par.safety)) / d));   // VFH+ кеңейту
     int k0 = (int)floor((beta - gam) / al), k1 = (int)floor((beta + gam) / al);
     for (int k = k0; k <= k1; k++) h[((k % n) + n) % n] += m;
   }
@@ -676,7 +681,7 @@ void zoneStep() {
 
 // ---------- Кедергілерді анықтау: карта ұяшықтарын объектілерге біріктіру (0,2 м радиуста), PCA бойынша өлшемі ----------
 const int OW = 15, OWN = (2 * OW + 1) * (2 * OW + 1), MAXOBJ = 12;
-struct Obj { int id; float x, y, len, wid, ang, d; int c0, n; int8_t side; };
+struct Obj { int id; float x, y, len, wid, ang, d; int c0, n; int8_t side; float sp, near, bear; };
 Obj objs[MAXOBJ]; int nObj = 0, objSeq = 0;
 int16_t objCells[OWN]; uint8_t objLab[OWN];
 uint32_t objMs = 0;
@@ -709,12 +714,48 @@ void detectObjects() {
     Obj &o = objs[nObj];
     o.x = mx + (l0 + l1) / 2 * pc - (q0 + q1) / 2 * ps; o.y = my + (l0 + l1) / 2 * ps + (q0 + q1) / 2 * pc; o.ang = pa;
     o.len = l1 - l0 + GS; o.wid = q1 - q0 + GS; o.d = max(0.0f, dmin - ROBOT_R - GS / 2); o.c0 = c0; o.n = n; o.side = 0; o.id = 0;
-    for (int k = 0; k < nPrev; k++) if (!used[k] && hypot(prev[k].x - o.x, prev[k].y - o.y) < 0.35) { used[k] = true; o.id = prev[k].id; o.side = prev[k].side; break; }   // есте сақтау
+    o.sp = 0;
+    for (int k = 0; k < nPrev; k++) if (!used[k] && hypot(prev[k].x - o.x, prev[k].y - o.y) < 0.35) { used[k] = true; o.id = prev[k].id; o.side = prev[k].side; o.sp = 0.6 * prev[k].sp + 0.4 * hypot(prev[k].x - o.x, prev[k].y - o.y) / 0.25; break; }   // есте сақтау, жылдамдығы
     if (!o.id) { o.id = ++objSeq; event("obj_new", o.wid, o.len); }
     nObj++;
   }
 }
 inline void objCellXY(int li, float &x, float &y) { int rcx = (int)floor((px + GO) / GS), rcy = (int)floor((py + GO) / GS); x = (rcx + li % (2 * OW + 1) - OW + 0.5) * GS - GO; y = (rcy + li / (2 * OW + 1) - OW + 0.5) * GS - GO; }
+
+// ---------- Жағдайды тану: кіші кедергі, ұзын қабырға, тар өткел, өтпейтін саңылау, U-тұзақ, қозғалатын ----------
+void situation() {
+  float th = theta(); int ah[MAXOBJ], na = 0;
+  for (int k = 0; k < nObj; k++) {
+    Obj &o = objs[k]; float best = 9, bx = 0, by = 0;
+    for (int q = o.c0; q < o.c0 + o.n; q++) { float x, y; objCellXY(objCells[q], x, y); float d = hypot(x - px, y - py); if (d < best) { best = d; bx = x; by = y; } }
+    o.near = best - ROBOT_R; o.bear = wrapA(atan2(by - py, bx - px) - th);
+    if (o.near < 0.9 && fabs(o.bear) < 1.05) ah[na++] = k;
+  }
+  Sit s = S_FREE; sitGap = -1;
+  bool mv = false; for (int i = 0; i < na; i++) if (objs[ah[i]].sp > 0.12 && objs[ah[i]].n < 40) mv = true;
+  if (mv) s = S_MOVE;
+  else {
+    bool oF = false, oL = false, oR = false;
+    forLocalPts([&](float x, float y) { float a = atan2(y, x), d = hypot(x, y) - ROBOT_R; if (d < 0.35) { if (a >= -0.5 && a <= 0.5) oF = true; else if (a > 0.5 && a <= 1.75) oL = true; else if (a < -0.5 && a >= -1.75) oR = true; } });
+    if (oF && oL && oR) s = S_TRAP;
+    else if (na) {
+      float g = 9; bool hasL = false, hasR = false;
+      for (int i = 0; i < na; i++) { if (objs[ah[i]].bear > 0) hasL = true; else hasR = true; }
+      if (hasL && hasR) {
+        for (int i = 0; i < na; i++) for (int j = 0; j < na; j++) {
+          Obj &a = objs[ah[i]], &b = objs[ah[j]]; if (!(a.bear > 0 && b.bear <= 0)) continue;
+          for (int q = a.c0; q < a.c0 + a.n; q++) for (int r = b.c0; r < b.c0 + b.n; r++) { float x1, y1, x2, y2; objCellXY(objCells[q], x1, y1); objCellXY(objCells[r], x2, y2); g = min(g, (float)hypot(x1 - x2, y1 - y2) - GS); }
+        }
+        sitGap = g; s = g < 2 * ROBOT_R + 0.10 ? S_GAPX : g < 0.8 ? S_GAP : S_FREE;
+      }
+      if (s == S_FREE) { int bi = ah[0]; for (int i = 1; i < na; i++) if (objs[ah[i]].near < objs[bi].near) bi = ah[i]; if (fabs(objs[bi].bear) < 0.6) s = objs[bi].len > 0.8 ? S_WALL : S_SMALL; }
+    }
+  }
+  if (s != sit) { sit = s; if (s != S_FREE) event("sit", s, sitGap); }
+  float c = sitGap > 0 ? (sitGap - 2 * ROBOT_R) / 2 : 0;       // әдіс параметрлерін бейімдеу: тар өткелде d0 мен қор азаяды
+  sitD0 = sit == S_GAP ? max(0.12f, min(par.d0, c + 0.04f)) : -1;
+  sitSafety = sit == S_GAP ? max(0.01f, min(par.safety, c - 0.02f)) : -1;
+}
 
 // ---------- Енін ескеріп айналып өту (VFH): жолды жапқан кедергінің жақын шетіне аралық мақсат ----------
 int bypId = 0; float subX = 0, subY = 0; bool subOk = false;
@@ -982,7 +1023,7 @@ int buildTel(char* b, int n, bool full) {
     k += snprintf(b + k, n - k, ",\"tp\":%.2f,\"cpu\":%.1f,\"heap\":%u,\"mem\":%u", tpUs / 1000.0, tpUs / 50000.0 * 100, (unsigned)ESP.getFreeHeap(),
       (unsigned)(sizeof grid + sizeof seenB + sizeof objCells + sizeof objLab + sizeof objs + sizeof radPx * 2));
   if (k < n) {                                                               // қорғау аймағы, кедергілер (ең жақын 5), айналып өту
-    k += snprintf(b + k, n - k, ",\"zn\":%d,\"zd\":%.2f,\"byp\":%d,\"sg\":[%.2f,%.2f],\"ob\":[", zoneNow, min(zoneDist, 9.0f), bypId, subOk ? subX : 0, subOk ? subY : 0);
+    k += snprintf(b + k, n - k, ",\"sit\":\"%s\",\"sgap\":%.2f,\"zn\":%d,\"zd\":%.2f,\"byp\":%d,\"sg\":[%.2f,%.2f],\"ob\":[", SIT_NAME[sit], sitGap, zoneNow, min(zoneDist, 9.0f), bypId, subOk ? subX : 0, subOk ? subY : 0);
     bool taken[MAXOBJ] = {false};
     for (int c = 0; c < 5 && k < n; c++) {
       int bi = -1; for (int q = 0; q < nObj; q++) if (!taken[q] && (bi < 0 || objs[q].d < objs[bi].d)) bi = q;
@@ -1266,7 +1307,7 @@ void loop() {
     ctrlMs = millis();
     obstacleWatch();
     zoneStep();
-    if (millis() - objMs >= 250) { objMs = millis(); detectObjects(); }
+    if (millis() - objMs >= 250) { objMs = millis(); detectObjects(); situation(); }
     if (mode == AUTO) autoStep();
     else if (mode == EXPLORE) exploreStep();
     else if (mode == DIST || mode == TURN) testStep();

@@ -258,14 +258,15 @@ const NAV = (() => {
       // ρ̂_g = min(d_g / R_g, 1), R_g = 1 м: мақсаттан алыста тебілу өзгермейді, ал мақсатқа жақын кедергі оны «бітемейді».
       const RG = 1.0, NG = 2, rg = Math.min(dg / RG, 1), fg = Math.pow(rg, NG), fg2 = dg < RG ? NG / 2 * Math.pow(rg, NG - 1) / RG : 0;
       const gux = dx / (dg || 1), guy = dy / (dg || 1);
-      const gs = this.gs, gw = this.gw, G = this.grid, rad = p.d0 + ROBOT.R;
+      const D0 = this.sitD0 ?? p.d0;   // тар өткелде әсер радиусы кішірейеді (жағдайға бейімделу)
+      const gs = this.gs, gw = this.gw, G = this.grid, rad = D0 + ROBOT.R;
       const cx0 = Math.max(0, Math.floor((r.x - rad) / gs)), cx1 = Math.min(gw - 1, Math.floor((r.x + rad) / gs));
       const cy0 = Math.max(0, Math.floor((r.y - rad) / gs)), cy1 = Math.min(this.gh - 1, Math.floor((r.y + rad) / gs));
       for (let cy = cy0; cy <= cy1; cy++) for (let cx = cx0; cx <= cx1; cx++) {
         const c = G[cy * gw + cx]; if (c < 3) continue;
         const ox = (cx + 0.5) * gs, oy = (cy + 0.5) * gs, dc = hyp(r.x - ox, r.y - oy);
-        const d = Math.max(dc - ROBOT.R, 0.04); if (d >= p.d0) continue;
-        const q = p.krep * (c / 15) * gs, mag = q * (1 / d - 1 / p.d0) / (d * d) * fg, mag2 = q * Math.pow(1 / d - 1 / p.d0, 2) * fg2;
+        const d = Math.max(dc - ROBOT.R, 0.04); if (d >= D0) continue;
+        const q = p.krep * (c / 15) * gs, mag = q * (1 / d - 1 / D0) / (d * d) * fg, mag2 = q * Math.pow(1 / d - 1 / D0, 2) * fg2;
         const fx = mag * (r.x - ox) / dc + mag2 * gux, fy = mag * (r.y - oy) / dc + mag2 * guy;
         Fr.x += fx; Fr.y += fy; reps.push({ x: ox, y: oy, fx, fy });
       }
@@ -279,7 +280,7 @@ const NAV = (() => {
       if (!trapped && this.lmFlag && (!old || hyp(r.x - old[0], r.y - old[1]) > 0.6)) this.lmFlag = false;
       // Жақсартылған APF: тұзақта кедергі шекарасы бойымен тангенстік қозғалыс (APF + wall following)
       const E = this.esc, frm = hyp(Fr.x, Fr.y);
-      if (p.escape && trapped && !E.on) {
+      if ((p.escape || this.sit === 'trap') && trapped && !E.on) {   // U-тұзақ анықталса — қашу режимі әрқашан
         E.on = true; E.dTrap = dg; E.t0 = this.t; E.n++;
         E.sign = (Fr.x * dy - Fr.y * dx) >= 0 ? 1 : -1;
         this.log('apf_esc', { n: E.n }, 'info');
@@ -376,6 +377,42 @@ const NAV = (() => {
       }
       this.objs = out;
     }
+    /* ---------- Жағдайды тану: кедергіні қалай көретініне қарай (кіші, қабырға, тар өткел, тұзақ, қозғалатын) ---------- */
+    situation() {
+      const r = this.rb, H = this.objHist || (this.objHist = new Map()), ahead = [];
+      let sit = 'free', gap = null;
+      for (const o of this.objs) {
+        const pv = H.get(o.id); let sp = 0;
+        if (pv && this.t > pv.t) { sp = hyp(o.x - pv.x, o.y - pv.y) / (this.t - pv.t); o.sp = 0.6 * (pv.sp || 0) + 0.4 * sp; } else o.sp = 0;
+        H.set(o.id, { x: o.x, y: o.y, t: this.t, sp: o.sp });
+        // кедергінің роботқа ең жақын нүктесі және бағыты
+        let best = Infinity, bx = 0, by = 0;
+        for (const [x, y] of o.cells) { const wx = (x + 0.5) * this.gs, wy = (y + 0.5) * this.gs, d = hyp(wx - r.x, wy - r.y); if (d < best) { best = d; bx = wx; by = wy; } }
+        const b = wrap(Math.atan2(by - r.y, bx - r.x) - r.th);
+        o.bear = b; o.near = best - ROBOT.R;
+        if (o.near < 0.9 && Math.abs(b) < 1.05) ahead.push(o);
+      }
+      if (ahead.some(o => o.sp > 0.12 && o.n < 40)) sit = 'move';
+      else {
+        const occ = (a0, a1, dm) => this.localPts().some(q => { const a = Math.atan2(q.y, q.x), d = hyp(q.x, q.y) - ROBOT.R; return a >= a0 && a <= a1 && d < dm; });
+        if (occ(-0.5, 0.5, 0.35) && occ(0.5, 1.75, 0.35) && occ(-1.75, -0.5, 0.35)) sit = 'trap';
+        else if (ahead.length) {
+          const L = ahead.filter(o => o.bear > 0), Rr = ahead.filter(o => o.bear <= 0);
+          if (L.length && Rr.length) {                       // екі жақта кедергі: арасындағы саңылау
+            let g = Infinity;
+            for (const a of L) for (const b of Rr) for (const [x1, y1] of a.cells) for (const [x2, y2] of b.cells) g = Math.min(g, hyp(x1 - x2, y1 - y2) * this.gs - this.gs);
+            gap = g; sit = g < 2 * ROBOT.R + 0.10 ? 'gapX' : g < 0.8 ? 'gap' : 'free';
+          }
+          if (sit === 'free') { const o = ahead.reduce((p, q) => q.near < p.near ? q : p); if (Math.abs(o.bear) < 0.6) sit = o.len > 0.8 ? 'wall' : 'small'; }
+        }
+      }
+      if (sit !== this.sit) { if (sit !== 'free') this.log('sit_' + sit, { g: gap ?? 0 }, 'info'); this.sit = sit; }
+      this.sitGap = gap;
+      // әдіс параметрлерін жағдайға бейімдеу
+      const c = gap != null ? (gap - 2 * ROBOT.R) / 2 : 0;
+      this.sitD0 = sit === 'gap' ? Math.max(0.12, Math.min(this.p.d0 ?? 0.4, c + 0.04)) : null;
+      this.sitSafety = sit === 'gap' ? Math.max(0.01, Math.min(this.p.safety ?? 0.08, c - 0.02)) : null;
+    }
     /* ---------- Енін ескеріп айналып өту: жолды жапқан кедергінің шетіне аралық мақсат қою ---------- */
     bypass(g, heur) {   // heur: TangentBug эвристикасы — шет нүктесі O бойынша d(x,O) + d(O,g) ең аз жақ
       const r = this.rb, dg = hyp(g.x - r.x, g.y - r.y), ag = Math.atan2(g.y - r.y, g.x - r.x), L = Math.min(dg, 1.6), inf = ROBOT.R + ROBOT.clear;
@@ -461,7 +498,7 @@ const NAV = (() => {
         const x = (cx + 0.5) * gs - r.x, y = (cy + 0.5) * gs - r.y, d = hyp(x, y);
         if (d > ws || d < 0.05 || d > dgoal + 0.25) continue; // мақсаттан арғы ұяшықтар есепке алынбайды
         const m = (c / 15) * (c / 15) * (1 - d / ws); // m = c*²·(a − b·d), нормаланған
-        const beta = Math.atan2(y, x), gam = Math.asin(Math.min(1, (ROBOT.R + p.safety) / d));
+        const beta = Math.atan2(y, x), gam = Math.asin(Math.min(1, (ROBOT.R + (this.sitSafety ?? p.safety)) / d));   // тар өткелде қор азаяды
         const k0 = Math.floor((beta - gam) / al), k1 = Math.floor((beta + gam) / al);
         for (let k = k0; k <= k1; k++) h[((k % n) + n) % n] += m;
       }
@@ -540,7 +577,7 @@ const NAV = (() => {
         const O = this.bypass(g, true); this.sub = O;
         if (!O) b.hMin = Infinity;
         else if (O.h < b.hMin - 0.03) { b.hMin = O.h; b.hT = this.t; }
-        else if (this.t - b.hT > 1.5) {                 // эвристика азаюын тоқтатты — жергілікті минимум: шекара бойымен жүру
+        else if (this.t - b.hT > 1.5) {   // эвристика азаймайды немесе U-тұзақ — шекара бойымен жүру
           b.mode = 'FOLLOW'; b.hit = { x: r.x, y: r.y }; b.dHit = dg; b.dFol = Math.min(b.dFol ?? Infinity, dg); b.travelled = 0; b.sPrev = null; b.hits.push(b.hit); this.sub = null;
           this.log('bug_hit', { i: b.hits.length, x: r.x, y: r.y }, 'info');
         }
@@ -629,7 +666,7 @@ const NAV = (() => {
       const t0 = (typeof performance !== 'undefined' ? performance : Date).now();
       let u;
       this.himm();
-      if (this.t - this.objT >= 0.25) { this.objT = this.t; this.detectObjects(); }
+      if (this.t - this.objT >= 0.25) { this.objT = this.t; this.detectObjects(); this.situation(); }
       if (this.ex) u = this.exploreStep();
       if (u) { /* бос бағыт жоқ: орнында бұрылу */ }
       else if (this.cfg.algo === 'bug') u = this.ctrlBug();   // Bug2 кедергі шекарасымен өзі жүреді
@@ -645,6 +682,8 @@ const NAV = (() => {
       this.M.tp += tp; this.M.tpMax = Math.max(this.M.tpMax, tp); this.M.steps++;
       this.note = u.note || null;
       if (this.done) return;
+      // Қозғалатын кедергі: тоқтап күту мен баяулау симуляцияда соқтығысуды көбейтті (кедергі жол бермейді),
+      // сондықтан жағдай тек тіркеледі, ал қорғау қабаты мен әдіс оны кәдімгі кедергідей айналып өтеді.
       // басқару шектеулері → дөңгелек жылдамдықтары
       const us = this.safety(u); this.safeSt = us.safe;
       let v = clamp(us.v, -0.1, this.c.vmax), w = clamp(us.w, -ROBOT.wmax, ROBOT.wmax);

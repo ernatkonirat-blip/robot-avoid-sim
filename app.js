@@ -343,6 +343,12 @@ function draw(now = performance.now()) {
       if (V.ks != null) arrow(g, X(r.x), Y(r.y), Math.cos(V.ks * al) * R1 * 1.2, -Math.sin(V.ks * al) * R1 * 1.2, col['--ink'], 3);
     }
   }
+  if (sim.sit && showA) {                                   // робот анықтаған жағдай
+    const D = I18N[lang], tx = D.sit_lbl + ': ' + (D.sit[sim.sit] || sim.sit) + (sim.sitGap != null && (sim.sit === 'gap' || sim.sit === 'gapX') ? ' ' + fmt(sim.sitGap, 2) + ' м' : '');
+    g.font = '700 13px Archivo, system-ui, sans-serif'; g.textAlign = 'left'; g.textBaseline = 'top';
+    const tw = g.measureText(tx).width; g.fillStyle = alpha(col['--floor'], 0.9); g.fillRect(8, 8, tw + 16, 24);
+    g.fillStyle = sim.sit === 'free' ? col['--mut'] : col['--sig']; g.fillText(tx, 16, 13); g.textBaseline = 'alphabetic';
+  }
   if (sim.colliding) { g.strokeStyle = col['--bad']; g.lineWidth = 3; g.beginPath(); g.arc(X(r.x), Y(r.y), (NAV.ROBOT.R * RK + 0.05) * S, 0, 7); g.stroke(); }
   const danger = Math.min(...sim.read) < 0.3;
   paintRobot(g, X(r.x), Y(r.y), r.th, S * RK, danger || sim.colliding ? col['--bad'] : ac(), $('L_sonar').checked && ph.i >= 1 && ph.i <= 3 ? 1 : -1, 0.5 + 0.5 * Math.sin(now / 200), NAV.ROBOT.radar[sim.radLast]);

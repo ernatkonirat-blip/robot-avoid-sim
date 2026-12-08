@@ -272,7 +272,7 @@ function drawLog() {
   $('lvLog').innerHTML = S.log.map(e => {
     const cls = ['done', 'wp', 'leave', 'esc_end', 'conn', 'saved', 'map_done', 'reconn'].includes(e.k) ? 'ok' : ['stuck', 'timeout', 'nopath', 'guard', 'disc'].includes(e.k) ? 'err' : ['lm', 'lost', 'retH', 'esc', 'obs'].includes(e.k) ? 'warn' : '';
     const AN = ['APF', 'VFH+', S.tel && S.tel.par && S.tel.par.tangent === 0 ? 'Bug2' : 'TangentBug'];
-    const a2 = e.k === 'obs' ? { s: D().s_dir[Math.round(e.a)] || '', b: e.b } : e.k === 'start' ? { a: e.a, m: AN[Math.round(e.b)] || '' } : e.k === 'algo' ? { m: AN[Math.round(e.a)] || '' } : { a: e.a, b: e.b };
+    const a2 = e.k === 'obs' ? { s: D().s_dir[Math.round(e.a)] || '', b: e.b } : e.k === 'start' ? { a: e.a, m: AN[Math.round(e.b)] || '' } : e.k === 'algo' ? { m: AN[Math.round(e.a)] || '' } : e.k === 'sit' ? { s: D().sit[['free', 'small', 'wall', 'gap', 'gapX', 'trap', 'move'][Math.round(e.a)]] || '', g: e.b > 0 ? ` (${fmt(e.b, 2)} м)` : '' } : { a: e.a, b: e.b };
     return `<li><time style="width:auto">${e.tm}</time><span class="${cls}">${esc(fill(E[e.k] || e.k, a2))}</span></li>`;
   }).join('');
 }
@@ -312,10 +312,57 @@ function onEvent(k, a, b, d) {
   if (k === 'pg' && WZ.st === 'wg') { WZ.g = b ? t('lv_wz_gfix') : t('lv_wz_gok'); wzSet('done'); }
   // жүрістер тарихы
   const met = () => ({ L: 0, dmin: Infinity, nz: 0, zPrev: 0, sx: d.x, sy: d.y, px: d.x, py: d.y });   // нақты жүріс көрсеткіштері
-  if (k === 'start') S.mission = { t0: Date.now(), md: 'goal', algo: d.algo, wps: S.wps.slice(), m: met() };
+  if (k === 'start') S.mission = { t0: Date.now(), md: 'goal', algo: d.algo, wps: S.wps.slice(), m: met(), scn: S.scn ? S.scn.id : null };
   if (k === 'map_start') S.mission = { t0: Date.now(), md: 'map', algo: d.algo, wps: [], m: met() };
   if (['done', 'map_done', 'stuck', 'timeout', 'nopath', 'stopped'].includes(k) && S.mission) { setTimeout(() => saveRun(k), 1300); }
 }
+
+/* ===== Нақты роботқа арналған сценарийлер: әр әдіске 3 сценарий (робот (0; 0) нүктесінде, алға — x, солға — y) ===== */
+const SCN = [
+  { id: 'a1', algo: 'apf', obs: [[1.0, 0, 0.3, 0.3]], wps: [[2.0, 0]],
+    kk: ['Жеке кедергі', 'Роботтан 1 м алға 30 × 30 см қорап қой. Мақсат — 2 м алда.', 'Кіші кедергі. Тебілу өрісі роботты бұрып, қорапты айналып өтеді.'],
+    ru: ['Одиночное препятствие', 'Поставьте коробку 30 × 30 см в 1 м перед роботом. Цель — 2 м впереди.', 'Малое препятствие. Поле отталкивания поворачивает робота, он объезжает коробку.'] },
+  { id: 'a2', algo: 'apf', obs: [[1.8, -0.3, 0.3, 0.3]], wps: [[1.8, 0]],
+    kk: ['Мақсаттың жанындағы кедергі (GNRON)', 'Мақсат 1,8 м алда. Қорапты мақсаттың оң жағына, 30 см жерге қой.', 'Ge–Cui түзетуінің арқасында тебілу мақсат маңында әлсірейді, робот мақсатқа 15 см-ге дейін жетеді.'],
+    ru: ['Препятствие у цели (GNRON)', 'Цель в 1,8 м впереди. Поставьте коробку справа от цели на 30 см.', 'Благодаря поправке Ge–Cui отталкивание у цели слабеет, робот подходит к цели ближе 15 см.'] },
+  { id: 'a3', algo: 'apf', obs: [[1.2, 0, 0.1, 0.7], [0.95, 0.35, 0.5, 0.1], [0.95, -0.35, 0.5, 0.1]], wps: [[2.2, 0]], par: { escape: 1 },
+    kk: ['U-тұзақ', 'Роботтан 0,7 м алда ашық жағы роботқа қараған U-тұзақ жаса: ені 70 см, тереңдігі 50 см. Мақсат тұзақтың артында, 2,2 м алда.', 'Жергілікті минимум. Робот «U-тұзақ» жағдайын танып, қашу режимімен кедергі бойымен шығады.'],
+    ru: ['U-ловушка', 'В 0,7 м перед роботом сделайте U-ловушку открытой стороной к роботу: ширина 70 см, глубина 50 см. Цель за ловушкой, 2,2 м впереди.', 'Локальный минимум. Робот распознаёт «U-ловушку» и выходит в режиме выхода вдоль препятствия.'] },
+  { id: 'v1', algo: 'vfh', obs: [[1.0, 0.45, 0.4, 0.4], [1.0, -0.45, 0.4, 0.4]], wps: [[2.0, 0]],
+    kk: ['Тар өткел', '1 м алда екі қорапты қатар қой, арасында 50 см өткел қалсын (роботтың ені 34 см). Мақсат — 2 м алда.', '«Тар өткел» жағдайы. VFH+ қорды азайтып, өткелдің ортасынан өтеді.'],
+    ru: ['Узкий проход', 'В 1 м впереди поставьте две коробки рядом, между ними проход 50 см (ширина робота 34 см). Цель — 2 м впереди.', 'Ситуация «узкий проход». VFH+ уменьшает запас и проходит посередине.'] },
+  { id: 'v2', algo: 'vfh', obs: [[1.0, 0.15, 0.1, 1.2]], wps: [[2.2, 0]],
+    kk: ['Ұзын қабырға', '1 м алда ұзындығы 1,2 м қабырғаны (тақта, кітаптар) роботқа көлденең қой, ортасы сәл солға ығыссын. Мақсат — 2,2 м алда.', 'Робот кедергінің енін өлшеп, жақын (оң) шетіне аралық мақсат қойып айналып өтеді.'],
+    ru: ['Длинная стена', 'В 1 м впереди поставьте стену длиной 1,2 м (доска, книги) поперёк, середина чуть левее. Цель — 2,2 м впереди.', 'Робот измеряет ширину препятствия и объезжает его через промежуточную цель у ближнего (правого) края.'] },
+  { id: 'v3', algo: 'vfh', obs: [[0.8, 0.15, 0.3, 0.3], [1.6, -0.15, 0.3, 0.3]], wps: [[2.4, 0]],
+    kk: ['Слалом', 'Екі қорап: біріншісі 0,8 м алда, 15 см солға; екіншісі 1,6 м алда, 15 см оңға. Мақсат — 2,4 м алда.', 'Әр кедергі жеке анықталады (K1, K2). Робот жылан тәрізді, тегіс өтеді.'],
+    ru: ['Слалом', 'Две коробки: первая в 0,8 м впереди, на 15 см левее; вторая в 1,6 м, на 15 см правее. Цель — 2,4 м впереди.', 'Каждое препятствие определяется отдельно (K1, K2). Робот проходит змейкой, плавно.'] },
+  { id: 'b1', algo: 'bug', obs: [[0.8, 0.2, 0.15, 0.15], [1.2, -0.25, 0.15, 0.15], [1.5, 0.3, 0.15, 0.15], [1.9, -0.1, 0.15, 0.15]], wps: [[2.5, 0]], par: { tangent: 1 },
+    kk: ['Ағаштар (бөлек кедергілер)', '4 кішкене кедергіні (бөтелке, қорап) суреттегідей 40–50 см аралықпен шашыр. Мақсат — 2,5 м алда.', 'TangentBug әр кедергіні шетінен өтіп, қысқа жолмен жетеді. Классикалық Bug2-мен салыстыру үшін «TangentBug» белгісін алып тастап, қайталап көр.'],
+    ru: ['Деревья (отдельные препятствия)', 'Расставьте 4 небольших препятствия (бутылки, коробки) как на рисунке, через 40–50 см. Цель — 2,5 м впереди.', 'TangentBug обходит каждое препятствие с края и доходит коротким путём. Для сравнения с классическим Bug2 снимите флажок «TangentBug» и повторите.'] },
+  { id: 'b2', algo: 'bug', obs: [[1.0, 0, 0.1, 1.5]], wps: [[1.8, 0]],
+    kk: ['Ұзын қабырғаны айналу', '1 м алда ұзындығы 1,5 м қабырғаны көлденең қой. Мақсат қабырғаның ар жағында, 1,8 м алда.', 'Робот шекара бойымен жүріп, мақсатқа жақын жол көрінгенде шығады (d_reach < d_followed).'],
+    ru: ['Обход длинной стены', 'В 1 м впереди поставьте поперёк стену длиной 1,5 м. Цель за стеной, 1,8 м впереди.', 'Робот идёт вдоль границы и покидает её, когда видит путь ближе к цели (d_reach < d_followed).'] },
+  { id: 'b3', algo: 'bug', obs: [[1.3, 0, 0.1, 0.8], [1.0, 0.4, 0.6, 0.1], [1.0, -0.4, 0.6, 0.1]], wps: [[2.1, 0]],
+    kk: ['Терең U-тұзақ', 'U-тұзақ: ені 80 см, тереңдігі 60 см, ашық жағы роботқа қарасын (0,7 м алда). Мақсат тұзақтың артында, 2,1 м алда.', 'APF мен VFH-ке қиын жағдай. Bug шекара бойымен тұзақтан міндетті түрде шығады (толықтық қасиеті).'],
+    ru: ['Глубокая U-ловушка', 'U-ловушка: ширина 80 см, глубина 60 см, открытой стороной к роботу (0,7 м впереди). Цель за ловушкой, 2,1 м впереди.', 'Трудный случай для APF и VFH. Bug гарантированно выходит из ловушки вдоль границы (свойство полноты).'] },
+];
+function scnText(s) { return s[L()] || s.kk; }
+function drawScn() {
+  const box = $('lvScnList'); if (!box) return;
+  const list = SCN.filter(s => s.algo === S.algo);
+  box.innerHTML = list.map(s => { const [n, set, exp] = scnText(s); const on = S.scn && S.scn.id === s.id;
+    return `<div class="scn${on ? ' on' : ''}"><div class="hrow"><b>${esc(n)}</b><button data-scn="${s.id}">${t(on ? 'lv_scn_on' : 'lv_scn_load')}</button></div><p><span class="lbl">${t('lv_scn_set')}</span> ${esc(set)}</p><p><span class="lbl">${t('lv_scn_exp')}</span> ${esc(exp)}</p></div>`; }).join('');
+}
+$('lvScnList').addEventListener('click', e => {
+  const b = e.target.closest('[data-scn]'); if (!b) return;
+  const s = SCN.find(q => q.id === b.dataset.scn); if (!s) return;
+  S.scn = s; S.algo = s.algo; S.wps = s.wps.map(p => p.slice());
+  for (const x of document.querySelectorAll('[data-lalgo]')) x.setAttribute('aria-pressed', x.dataset.lalgo === s.algo);
+  send({ c: 'algo', a: s.algo });
+  for (const [k, v] of Object.entries(s.par || {})) send({ c: 'par', k, v });
+  S.autoFit = true; buildPar(); wpText(); drawScn(); render();
+});
 
 /* ===== жүрістер тарихы (браузерде сақталады) ===== */
 function loadRuns() { try { return JSON.parse(localStorage.getItem('v15runs') || '[]'); } catch (e) { return []; } }
@@ -325,7 +372,7 @@ function decim(a, n) { if (a.length <= n) return a.map(p => [+p[0].toFixed(3), +
 function saveRun(res) {
   const m = S.mission || { t0: Date.now(), md: 'manual', algo: S.tel ? S.tel.algo : S.algo, wps: S.wps.slice() };
   let free = 0; if (S.map) for (const c of S.map.cells) if (c) free++;
-  const run = { id: Date.now(), ts: Date.now(), md: m.md, algo: m.algo, res, dur: Math.round((Date.now() - m.t0) / 1000), area: S.map ? free * S.map.gs * S.map.gs : 0, nobs: S.obs.length, wps: m.wps, trail: decim(S.trail, 900), map: S.mapRaw || null };
+  const run = { id: Date.now(), ts: Date.now(), md: m.md, scn: m.scn || null, algo: m.algo, res, dur: Math.round((Date.now() - m.t0) / 1000), area: S.map ? free * S.map.gs * S.map.gs : 0, nobs: S.obs.length, wps: m.wps, trail: decim(S.trail, 900), map: S.mapRaw || null };
   if (m.m) {                                                            // көрсеткіштер (6), (9), (10), (13)
     const M = m.m, d = S.tel, g = m.wps.length ? m.wps[m.wps.length - 1] : null;
     let Ld = 0, px = M.sx, py = M.sy; for (const [x, y] of m.wps) { Ld += Math.hypot(x - px, y - py); px = x; py = y; }
@@ -357,7 +404,7 @@ function drawRuns() {
   drawStats();
   tb.innerHTML = RUNS.map((r, i) => {
     const dt = new Date(r.ts), tm = dt.toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit' }) + ' ' + dt.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
-    return `<tr class="${S.viewRun && S.viewRun.id === r.id ? 'on' : ''}"><td>${RUNS.length - i}</td><td style="text-align:left">${tm}</td><td style="text-align:left">${D2.lv_rmode[r.md] || r.md}</td><td style="text-align:left">${r.algo === 'bug' ? 'Bug2' : String(r.algo).toUpperCase()}</td><td style="text-align:left">${D2.lv_res[r.res] || r.res}</td><td>${r.dur} с</td>${mc(r.met && r.met.L, 2)}${mc(r.met && r.met.dmin, 2)}${r.met ? `<td>${r.met.nz}</td>` : '<td>–</td>'}${mc(r.met && r.met.eg, 2)}${mc(r.met && r.met.eta, 0)}<td>${fmt(r.area, 1)} м²</td><td class="acts"><button data-v="${r.id}">${t('lv_hist_view')}</button> <button data-x="${r.id}" aria-label="${t('lv_hist_del')}"><svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg></button></td></tr>`;
+    return `<tr class="${S.viewRun && S.viewRun.id === r.id ? 'on' : ''}"><td>${RUNS.length - i}</td><td style="text-align:left">${tm}</td><td style="text-align:left">${r.scn && SCN.find(s => s.id === r.scn) ? esc(scnText(SCN.find(s => s.id === r.scn))[0]) : D2.lv_rmode[r.md] || r.md}</td><td style="text-align:left">${r.algo === 'bug' ? 'Bug2' : String(r.algo).toUpperCase()}</td><td style="text-align:left">${D2.lv_res[r.res] || r.res}</td><td>${r.dur} с</td>${mc(r.met && r.met.L, 2)}${mc(r.met && r.met.dmin, 2)}${r.met ? `<td>${r.met.nz}</td>` : '<td>–</td>'}${mc(r.met && r.met.eg, 2)}${mc(r.met && r.met.eta, 0)}<td>${fmt(r.area, 1)} м²</td><td class="acts"><button data-v="${r.id}">${t('lv_hist_view')}</button> <button data-x="${r.id}" aria-label="${t('lv_hist_del')}"><svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg></button></td></tr>`;
   }).join('');
 }
 $('lvRuns').addEventListener('click', e => {
@@ -509,6 +556,18 @@ function render() {
       g.strokeStyle = C['--sig']; g.lineWidth = 2; g.setLineDash([6, 5]); g.beginPath(); g.moveTo(sx(ox), sy(oy)); g.lineTo(sx(ox) + Math.cos(a) * L2, sy(oy) - Math.sin(a) * L2); g.stroke(); g.setLineDash([]);
     }
   }
+  // таңдалған сценарий: кедергілерді қай жерге қою керек (штрихталған жоспар)
+  if (S.scn && !S.viewRun) {
+    g.save(); g.setLineDash([6, 5]); g.strokeStyle = C['--mut']; g.fillStyle = 'rgba(120,120,120,.10)'; g.lineWidth = 1.5;
+    for (const [x, y, w, h] of S.scn.obs) { g.fillRect(sx(x - w / 2), sy(y + h / 2), w * VS, h * VS); g.strokeRect(sx(x - w / 2), sy(y + h / 2), w * VS, h * VS); }
+    g.restore();
+  }
+  if (d.sit) {                                                // робот анықтаған жағдай
+    const D2 = D(), tx = D2.sit_lbl + ': ' + (D2.sit[d.sit] || d.sit) + (d.sgap > 0 && (d.sit === 'gap' || d.sit === 'gapX') ? ' ' + fmt(d.sgap, 2) + ' м' : '');
+    g.font = '700 13px Archivo, system-ui, sans-serif'; g.textAlign = 'left'; g.textBaseline = 'top';
+    const tw = g.measureText(tx).width; g.fillStyle = C['--pan']; g.globalAlpha = 0.9; g.fillRect(8, 8, tw + 16, 24); g.globalAlpha = 1;
+    g.fillStyle = d.sit === 'free' ? C['--mut'] : C['--sig']; g.fillText(tx, 16, 13); g.textBaseline = 'alphabetic';
+  }
   // 3 қорғау аймағы (роботтың шетінен 15 / 35 / 60 см) және робот анықтаған кедергілер
   if (d.zn != null) {
     const zc = [C['--bad'], C['--sig'], C['--ok']];
@@ -576,13 +635,14 @@ $('lvZi').onclick = () => { S.autoFit = false; S.view.half = Math.max(0.5, S.vie
 $('lvZo').onclick = () => { S.autoFit = false; S.view.half = Math.min(20, S.view.half * 1.4); render(); };
 $('lvZf').onclick = () => { S.autoFit = true; render(); };
 $('lvPick').addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; for (const x of $('lvPick').children) x.setAttribute('aria-pressed', x === b); S.pick = b.dataset.pk; });
-$('lvClrWp').onclick = () => { S.wps = []; wpText(); render(); };
+$('lvClrWp').onclick = () => { S.wps = []; S.scn = null; drawScn(); wpText(); render(); };
 $('lvClrMap').onclick = () => { S.trail = []; S.pts = []; S.map = null; S.obs = []; send({ c: 'act', a: 'r' }); obsPanel(); render(); };
 
 /* ===== командалар ===== */
 document.querySelector('.lvtabs').addEventListener('click', e => {
   const b = e.target.closest('[data-lalgo]'); if (!b) return;
   S.algo = b.dataset.lalgo; for (const x of document.querySelectorAll('[data-lalgo]')) x.setAttribute('aria-pressed', x === b);
+  if (S.scn && S.scn.algo !== S.algo) S.scn = null; drawScn();
   send({ c: 'algo', a: S.algo }); buildPar(); render();
 });
 $('lvGo').onclick = () => {
@@ -646,7 +706,7 @@ function buildPar() {
 }
 
 /* ===== тіл және іске қосу ===== */
-function relang() { wzDraw(); drawRuns(); if (S.viewRun) viewRun(S.viewRun.id); obsPanel(); buildSens(); buildPar(); connBtn(); status(stKey, stCls, stArg); wpText(); drawLog(); showTst(); mon(); render(); }
+function relang() { drawScn(); wzDraw(); drawRuns(); if (S.viewRun) viewRun(S.viewRun.id); obsPanel(); buildSens(); buildPar(); connBtn(); status(stKey, stCls, stArg); wpText(); drawLog(); showTst(); mon(); render(); }
 $('langSeg').addEventListener('click', () => setTimeout(relang, 0));
 const ro = new ResizeObserver(() => render()); ro.observe($('lvWorld'));
 new MutationObserver(() => { readCol(); render(); }).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
