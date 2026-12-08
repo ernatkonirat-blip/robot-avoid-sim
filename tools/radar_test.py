@@ -45,7 +45,9 @@ async def watch(link, title, getter, seconds=6.0):
             vals.append(d)
         print(f"\r   қазір: {fmt(d)}   ", end="", flush=True)
     print()
-    return statistics.median(vals) if vals else None
+    m = statistics.median(vals) if vals else None
+    print(f"   медиана: {fmt(m).strip()}, ең жақыны: {fmt(min(vals)).strip() if vals else 'жоқ'}, өлшеу саны: {len(vals)}")
+    return m
 
 
 async def hold(link, a):
@@ -149,10 +151,14 @@ async def main():
         seen = sum(1 for x in rb if x > 0)
         res.append(("Радар сканері", seen >= 3, f"{seen}/9 бағыт өлшенді" + ("" if seen >= 3 else " — серво бұрылмай тұр ма?")))
 
+    except Exception as e:
+        print(f"\nБАЙЛАНЫС ҮЗІЛДІ: {e}")
+        print("Робот қайта іске қосылған болуы мүмкін (сол сәтте бір рет «пип» естілді ме?).")
+        print("Көбіне себебі — серво ток тартып, ESP32-нің кернеуі түсіп кетеді. Серво қорегін LM2596 5 В-тан ал, аккумуляторларды қос.")
+    finally:
         print("\n================ ҚОРЫТЫНДЫ ================")
         for name, ok, note in res:
             print(f"{'ДҰРЫС ' if ok else 'НАЗАР '} {name:<16} {note}")
-    finally:
         try:
             await link.send({"c": "srv"})          # радар сканерге қайтады
         except Exception:
