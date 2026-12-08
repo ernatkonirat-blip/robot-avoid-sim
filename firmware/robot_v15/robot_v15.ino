@@ -240,6 +240,9 @@ volatile uint32_t eRise[NP], eFall[NP]; volatile bool eDone[NP];
 float sonarD[NS]; uint32_t sonarT[NS];                 // виртуал датчиктер (алгоритмдер үшін)
 float physD[NP]; uint32_t physT[NP];                   // физикалық өлшеулер
 float radD[NRB]; uint32_t radMs[NRB];                  // радар секторлары
+float radPx[NRB], radPy[NRB]; bool radOk[NRB];          // радар нүктелері әлемдік координатта
+const uint32_t RAD_STALE = 1500;                       // осыдан ескі радар нүктесі есепке алынбайды, мс
+inline float wrapRad(float a) { while (a > PI) a -= 2 * PI; while (a < -PI) a += 2 * PI; return a; }
 int radIdx = 4, radDir = 1; uint32_t servoMovedMs = 0;
 int radHold = -999;                                    // тексеру: радарды бір бұрышта ұстау (−999 — сканер)
 float rearD = -1;
@@ -279,7 +282,7 @@ void sonarInit() {
     attachInterruptArg(digitalPinToInterrupt(P_ECHO[k]), echoIsr, (void*)(intptr_t)k, CHANGE);
   }
   for (int i = 0; i < NS; i++) { sonarD[i] = -1; sonarT[i] = 0; }
-  for (int b = 0; b < NRB; b++) { radD[b] = -1; radMs[b] = 0; }
+  for (int b = 0; b < NRB; b++) { radD[b] = -1; radMs[b] = 0; radOk[b] = false; }
   servoInit(); radIdx = 4; servoDeg(0);
 }
 int groupOf(int g, int* ks) { if (g == 2) { ks[0] = 2; ks[1] = 3; return 2; } ks[0] = g; return 1; }
@@ -290,9 +293,16 @@ void sonarFire(int g) {
   digitalWrite(tp, LOW); delayMicroseconds(2); digitalWrite(tp, HIGH); delayMicroseconds(10); digitalWrite(tp, LOW);
   sonarTrigUs = micros(); sonarWaiting = true;
 }
-float zoneMin(float a0, float a1, uint32_t& te) {     // радар секторларының ең жақыны (соңғы 1,5 с)
-  float m = -1; te = 0;
-  for (int b = 0; b < NRB; b++) if (RAD_ANG[b] >= a0 && RAD_ANG[b] <= a1 && radD[b] > 0 && millis() - radMs[b] < 1500 && (m < 0 || radD[b] < m)) { m = radD[b]; te = (uint32_t)(m * 2 / 343.0e-6); }
+// Радар нүктелері роботтың ағымдағы орнына қайта есептеледі: робот бұрылса немесе жылжыса,
+// ескі өлшеу оның жаңа бағытына «көшеді», сондықтан бағыт қатесі болмайды.
+float zoneMin(float a0, float a1, uint32_t& te) {
+  float m = -1, th = theta(); te = 0;
+  for (int b = 0; b < NRB; b++) {
+    if (!radOk[b] || millis() - radMs[b] > RAD_STALE) continue;
+    float dx = radPx[b] - px, dy = radPy[b] - py, rel = wrapRad(atan2(dy, dx) - th) * RAD_TO_DEG;
+    if (rel >= a0 - 7.5 && rel <= a1 + 7.5) { float d = max(0.02f, (float)hypot(dx, dy) - SONAR_OFF); if (m < 0 || d < m) m = d; }
+  }
+  if (m > 0) te = (uint32_t)(m * 2 / 343.0e-6);
   return m;
 }
 void updateVirtual() {
@@ -319,7 +329,12 @@ void sonarStep() {
         physD[k] = d; physT[k] = d > 0 ? te : 0;
         if (k == 3) {                                  // радар
           float a = radarAng();
-          if (cfg2.radar) { radD[radIdx] = d; radMs[radIdx] = millis(); }
+          if (cfg2.radar) {
+            radD[radIdx] = d; radMs[radIdx] = millis();
+            float aw = theta() + a * DEG_TO_RAD;
+            radOk[radIdx] = d > 0 && d < 3.9;
+            if (radOk[radIdx]) { radPx[radIdx] = px + (SONAR_OFF + d) * cos(aw); radPy[radIdx] = py + (SONAR_OFF + d) * sin(aw); }
+          }
           float pv = cfg2.radar ? prevRad[radIdx] : prevP[3];
           bool ok = d > 0 && pv > 0 && fabs(d - pv) < 0.15;   // бір бағытта екі рет қатар бірдей болса ғана кедергі
           if (calm) himmUpdate(a, d, ok);
@@ -399,7 +414,7 @@ float Ffx = 0, Ffy = 0; bool Fhas = false; int turnSign = 0; bool lmFlag = false
 struct { bool on = false; int sign = 1; float dTrap = 0; uint32_t t0 = 0; } esc;
 float FaX, FaY, FrX, FrY, Fx, Fy;                   // телеметрияға
 int prevK = -1, ksOut = -1, ktOut = -1;              // VFH
-struct { bool follow = false; float m0x, m0y, hx, hy, dHit, travelled; int hits, leaves, retries; float lostT; } bug;
+struct { bool follow = false; float m0x, m0y, hx, hy, dHit, travelled; int hits, leaves, retries; float lostT; float sPrev; bool hasPrev; } bug;
 float hist[72];
 const int POSEN = 80; float poseX[POSEN], poseY[POSEN]; int poseI = 0, poseCnt = 0; uint32_t poseMs = 0;   // 4 с, 50 мс сайын
 const int STKN = 30; float stkX[STKN], stkY[STKN]; int stkI = 0, stkCnt = 0; uint32_t stkMs = 0;      // 15 с, 0,5 с сайын
@@ -508,6 +523,15 @@ void ctrlVFH(float gx, float gy, float &v, float &w) {
 
 // ---------- Bug2 ----------
 const char* bugSt = "GOAL";
+// Робот құрған картада a бағыты бойынша L қашықтыққа дейін кедергі жоқ па (ені ±0,15 м)
+bool gridClear(float a, float L) {
+  float ca = cos(a), sa = sin(a);
+  for (float t = ROBOT_R; t <= L; t += GS * 0.5) for (int j = -1; j <= 1; j++) {
+    float o = j * 0.15, x = px + t * ca - o * sa, y = py + t * sa + o * ca; int k = cellIdx(x, y);
+    if (k < 0 || grid[k] >= 3) return false;
+  }
+  return true;
+}
 void ctrlBug(float gx, float gy, float &v, float &w) {
   float th = theta(), dg = hypot(gx - px, gy - py), ag = atan2(gy - py, gx - px);
   float R0 = rd(0), R1 = rd(1), R2 = rd(2), R3 = rd(3);
@@ -515,7 +539,7 @@ void ctrlBug(float gx, float gy, float &v, float &w) {
   if (!bug.follow) {
     float e = wrapA(ag - th);
     if (ahead < par.dhit && fabs(e) < 0.6) {
-      bug.follow = true; bug.hx = px; bug.hy = py; bug.dHit = dg; bug.travelled = 0; bug.hits++; bug.lostT = 0;
+      bug.follow = true; bug.hx = px; bug.hy = py; bug.dHit = dg; bug.travelled = 0; bug.hits++; bug.lostT = 0; bug.hasPrev = false;
       event("hit", bug.hits);
     } else {
       float front = min(R2, min(R1, R3) * 1.1f);
@@ -524,17 +548,17 @@ void ctrlBug(float gx, float gy, float &v, float &w) {
     }
   }
   float mx = gx - bug.m0x, my = gy - bug.m0y, ml = max((float)hypot(mx, my), 1e-3f);
-  float dLine = fabs((px - bug.m0x) * my - (py - bug.m0y) * mx) / ml;
+  float sLine = ((px - bug.m0x) * my - (py - bug.m0y) * mx) / ml, dLine = fabs(sLine);
+  bool crossed = bug.hasPrev && ((sLine > 0) != (bug.sPrev > 0));            // m-сызықты кесіп өтті
+  bug.sPrev = sLine; bug.hasPrev = true;
   bug.travelled += fabs(vLin) * 0.05;
-  if (bug.travelled > 0.4 && dLine < 0.12 && dg < bug.dHit - 0.15) {
-    float clear = min(R2, min(R1, R3));
-    float eg = fabs(wrapA(ag - th));
-    if (clear > par.dhit + 0.15 || clear > dg || eg > 0.8) {     // мақсат бағыты бос
+  if (bug.travelled > 0.4 && (dLine < 0.12 || crossed) && dg < bug.dHit - 0.15) {
+    if (gridClear(ag, min(dg, par.dhit + 0.4f))) {                            // робот құрған карта бойынша мақсат бағыты бос
       bug.follow = false; bug.leaves++; event("leave", bug.leaves);
       v = 0; w = 3 * wrapA(ag - th); bugSt = "LEAVE"; return;
     }
   }
-  if (bug.travelled > 1.5 && hypot(px - bug.hx, py - bug.hy) < 0.2) {
+  if (bug.travelled > 1.5 && hypot(px - bug.hx, py - bug.hy) < 0.3) {
     if (bug.retries >= 1) { stopAuto("nopath"); v = w = 0; return; }
     bug.retries++; bug.follow = false; bug.m0x = px; bug.m0y = py; event("retH"); v = w = 0; return;
   }
@@ -548,22 +572,52 @@ void ctrlBug(float gx, float gy, float &v, float &w) {
   } else { float e = par.dw - right; w = constrain(4.5 * e, -1.5, 1.5); v = par.vmax * constrain((R2 - par.dw) / 0.6, 0.35, 0.85); bugSt = "FOLLOW"; }
 }
 
-// ---------- Соқтығысудан қорғау қабаты: картаға емес, тікелей датчикке сүйенеді ----------
-// Карта қате болса да (одометрия ауытқуы, шу), робот алдындағы кедергіге соғылмайды.
+// ---------- Соқтығысудан қорғау қабаты: картаға емес, тікелей датчик нүктелеріне сүйенеді ----------
+// Роботтың алдындағы «дәлізге» (ені 2 × 0,18 м) түскен нүктелер ғана кедергі деп саналады,
+// сондықтан бүйірдегі бұрыштар бекер тоқтатпайды. Симуляциядағы safety() функциясымен бірдей.
 int avoidSide = 0; uint32_t avoidUntil = 0, backUntil = 0;
+float safeGap = 9;
+template <typename F> void forLocalPts(F use) {           // датчик нүктелері робот жүйесінде: x — алға, y — солға
+  float th = theta(), c = cos(th), sn = sin(th);
+  for (int b = 0; b < NRB; b++) {
+    if (!radOk[b] || millis() - radMs[b] > RAD_STALE) continue;
+    float dx = radPx[b] - px, dy = radPy[b] - py; use(dx * c + dy * sn, -dx * sn + dy * c);
+  }
+  auto own = [&](float relDeg, float d) { if (d > 0 && d < 3.9) { float o = SONAR_OFF + d, a = relDeg * DEG_TO_RAD; use(o * cos(a), o * sin(a)); } };
+  own(-90, physD[0]); own(90, physD[1]); own(180, physD[2]); if (!cfg2.radar) own(0, physD[3]);
+}
+float corridorGap() {                                    // алдыңғы дәліздегі ең жақын нүктеге дейінгі бос жол, м
+  float g = 9; forLocalPts([&](float x, float y) { if (x > 0 && fabs(y) < 0.18) g = min(g, x - 0.13f); }); return g;
+}
 void safetyLayer(float &v, float &w) {
-  float f = rd(2), fl = rd(3), fr = rd(1), l = rd(4), r = rd(0);
-  bool rearBlocked = rearD > 0 && rearD < 0.15;                              // артта да кедергі — шегінбей, орнында бұрылу
-  if (millis() < backUntil) { if (rearBlocked) { v = 0; w = avoidSide * 1.2; } else { v = -0.08; w = avoidSide * 0.6; } return; }     // кері шегіну
-  if (f < 0.13 || fl < 0.10 || fr < 0.10) { backUntil = millis() + 500; if (!avoidSide) avoidSide = (fl + l > fr + r) ? 1 : -1; v = -0.08; w = 0; static uint32_t aMs = 0; if (millis() - aMs > 1500) { aMs = millis(); event("avoid", f); } return; }
-  bool block = f < 0.30 || fl < 0.22 || fr < 0.22;
-  if (block) {
-    if (!avoidSide || millis() > avoidUntil) avoidSide = (fl + l > fr + r) ? 1 : -1;   // ашығырақ жаққа
-    avoidUntil = millis() + 1000;
+  const float HW = 0.18, FR = 0.13;
+  float gap = 9, gapB = 9, lOpen = 9, rOpen = 9, sideL = 9, sideR = 9;
+  forLocalPts([&](float x, float y) {
+    if (x > 0 && fabs(y) < HW) gap = min(gap, x - FR);
+    if (x < 0 && fabs(y) < HW) gapB = min(gapB, -x - FR);
+    if (x > -0.05) { float d = hypot(x, y); if (y > 0) lOpen = min(lOpen, d); else rOpen = min(rOpen, d); }
+    if (fabs(x) < 0.16) { if (y > 0) sideL = min(sideL, y); else sideR = min(sideR, -y); }
+  });
+  safeGap = gap;
+  bool rearBlocked = gapB < 0.06; int open = lOpen >= rOpen ? 1 : -1;
+  if (millis() < backUntil) { if (rearBlocked) { v = 0; w = avoidSide * 1.2; } else { v = -0.08; w = avoidSide * 0.6; } return; }   // кері шегіну
+  if (gap < 0.05) {                                                           // өте жақын
+    backUntil = millis() + 500; if (!avoidSide) avoidSide = open;
+    v = rearBlocked ? 0 : -0.08; w = rearBlocked ? avoidSide * 1.2 : 0;
+    static uint32_t aMs = 0; if (millis() - aMs > 1500) { aMs = millis(); event("avoid", gap); }
+    return;
+  }
+  float stopD = 0.12 + max(0.0f, vLin) * 0.4;
+  if (gap < stopD) {                                                          // алдыңғы дәліз бос емес: алға жүрмей, бұрылу
     if (v > 0) v = 0;
-    if (fabs(w) < 0.9 || (w > 0) != (avoidSide > 0)) w = 1.3 * avoidSide;
-  } else if (millis() > avoidUntil) avoidSide = 0;
-  if (l < 0.12) w -= 0.8; if (r < 0.12) w += 0.8;                            // бүйірден тым жақын
+    if (!avoidSide || millis() > avoidUntil) avoidSide = open;
+    avoidUntil = millis() + 800;
+    if (fabs(w) < 0.6) w = 1.3 * avoidSide;
+  } else {
+    if (millis() > avoidUntil) avoidSide = 0;
+    if (gap < 0.40 && v > 0) v *= constrain((gap - stopD) / (0.40 - stopD), 0.3, 1.0);   // жақындағанда баяулау
+  }
+  if (sideL < 0.24) w -= 0.6; if (sideR < 0.24) w += 0.6;                     // бүйірден тым жақын
 }
 
 // ---------- Автоматты режим: 20 Гц ----------
@@ -723,7 +777,7 @@ void handleCmd(const char* j) {
   if (!strcmp(c, "drive")) {
     if (mode != MANUAL) return;
     float l = 0, r = 0; jnum(j, "l", l); jnum(j, "r", r);
-    if (cfg.guard && l > 0 && r > 0 && frontMin() < 0.20) { l = r = 0; if (millis() - guardMs > 1000) event("guard"); guardMs = millis(); }
+    if (cfg.guard && l > 0 && r > 0 && corridorGap() < 0.10) { l = r = 0; if (millis() - guardMs > 1000) event("guard"); guardMs = millis(); }
     drive((int)l, (int)r); lastCmdMs = millis();
   } else if (!strcmp(c, "stop")) { stopAll(); if (mode != MANUAL) event("stopped", iwp); mode = MANUAL; }
   else if (!strcmp(c, "speed") && jnum(j, "v", v)) speedPct = constrain((int)v, 20, 100);
@@ -1017,7 +1071,7 @@ void setupWifi() {
 uint32_t doneMs = 0;
 void ledStep() {
   char c = 'o';
-  if (mode == AUTO || mode == EXPLORE) c = frontMin() < 0.25 ? 'r' : (algo == APF ? 'b' : algo == VFH ? 'g' : 'y');
+  if (mode == AUTO || mode == EXPLORE) c = corridorGap() < 0.15 ? 'r' : (algo == APF ? 'b' : algo == VFH ? 'g' : 'y');
   else if (mode == DIST || mode == TURN || mode == PROBE) c = 'w';
   else if (millis() - guardMs < 600) c = 'r';
   else if (evK == "done" && millis() - doneMs < 3000) c = ((millis() / 250) % 2) ? (algo == APF ? 'b' : algo == VFH ? 'g' : 'y') : 'o';
@@ -1073,7 +1127,7 @@ void loop() {
     else if (mode == PROBE) probeStep();
     else {
       if ((cmdL || cmdR) && millis() - lastCmdMs > LINK_TIMEOUT) stopAll();
-      if (cfg.guard && cmdL > 0 && cmdR > 0 && frontMin() < 0.20) { stopAll(); if (millis() - guardMs > 1000) event("guard"); guardMs = millis(); }
+      if (cfg.guard && cmdL > 0 && cmdR > 0 && corridorGap() < 0.10) { stopAll(); if (millis() - guardMs > 1000) event("guard"); guardMs = millis(); }
       if (cfg.guard && cmdL < 0 && cmdR < 0 && rearD > 0 && rearD < 0.15) { stopAll(); if (millis() - guardMs > 1000) event("guard", 1); guardMs = millis(); }
     }
   }

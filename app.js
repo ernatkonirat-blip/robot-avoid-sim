@@ -125,7 +125,7 @@ function arrow(g, x, y, dx, dy, c, wd) {
   g.beginPath(); g.moveTo(x + dx, y + dy); g.lineTo(x + dx - ux * hd - uy * hd * .5, y + dy - uy * hd + ux * hd * .5); g.lineTo(x + dx - ux * hd + uy * hd * .5, y + dy - uy * hd - ux * hd * .5); g.closePath(); g.fill();
 }
 /* Робот: үстінен көрініс. px, py — экрандағы центр, ang — экрандағы бұрыш (сағат тіліне қарсы оң), s — пиксель/метр */
-function paintRobot(g, px, py, ang, s, led, fire = -1, glow = 0) {
+function paintRobot(g, px, py, ang, s, led, fire = -1, glow = 0, ra = 0) {
   g.save(); g.translate(px, py); g.rotate(-ang);
   g.fillStyle = 'rgba(0,0,0,.22)'; g.beginPath(); g.ellipse(0.012 * s, 0.018 * s, 0.155 * s, 0.135 * s, 0, 0, 7); g.fill();
   for (const [wx, wy] of [[-0.075, 0.118], [0.075, 0.118], [-0.075, -0.118], [0.075, -0.118]]) {
@@ -139,13 +139,17 @@ function paintRobot(g, px, py, ang, s, led, fire = -1, glow = 0) {
     g.fillStyle = '#b5121b'; g.fillRect(-0.005 * s, -0.055 * s, 0.045 * s, 0.035 * s);
     g.fillStyle = '#2f3237'; g.fillRect(-0.095 * s, 0.03 * s, 0.075 * s, 0.03 * s);
   }
-  NAV.ROBOT.sonar.forEach((a, i) => {
-    g.save(); g.rotate(-a); g.translate(0.106 * s, 0);
+  // HC-SR04: оң, сол, артқы (бекітілген) және алдыңғы SG90 радардағы датчик
+  const sonarBox = (hl) => {
     g.fillStyle = '#2a6fb0'; g.beginPath(); g.roundRect(-0.009 * s, -0.024 * s, 0.018 * s, 0.048 * s, 0.004 * s); g.fill();
     if (s > 60) { g.fillStyle = '#d7dde4'; for (const e of [-0.012, 0.012]) { g.beginPath(); g.arc(0.003 * s, e * s, 0.0075 * s, 0, 7); g.fill(); } }
-    if (i === fire) { g.strokeStyle = col['--sig']; g.lineWidth = Math.max(2, s * 0.006); g.beginPath(); g.roundRect(-0.013 * s, -0.028 * s, 0.026 * s, 0.056 * s, 0.006 * s); g.stroke(); }
-    g.restore();
-  });
+    if (hl) { g.strokeStyle = col['--sig']; g.lineWidth = Math.max(2, s * 0.006); g.beginPath(); g.roundRect(-0.013 * s, -0.028 * s, 0.026 * s, 0.056 * s, 0.006 * s); g.stroke(); }
+  };
+  [NAV.ROBOT.side[0], NAV.ROBOT.side[1], NAV.ROBOT.rear].forEach(a => { g.save(); g.rotate(-a); g.translate(0.106 * s, 0); sonarBox(false); g.restore(); });
+  g.save(); g.translate(0.075 * s, 0);
+  g.fillStyle = '#26292e'; g.beginPath(); g.roundRect(-0.022 * s, -0.016 * s, 0.03 * s, 0.032 * s, 0.004 * s); g.fill();   // SG90 корпусы
+  g.fillStyle = '#e8e8e8'; g.beginPath(); g.arc(0, 0, 0.012 * s, 0, 7); g.fill();
+  g.rotate(-ra); g.translate(0.03 * s, 0); sonarBox(fire >= 0); g.restore();
   const lr = Math.max(3.5, 0.026 * s);
   if (glow) { g.fillStyle = alpha(led, 0.25 + 0.2 * glow); g.beginPath(); g.arc(0.02 * s, 0.045 * s, lr * 2.2, 0, 7); g.fill(); }
   g.fillStyle = led; g.strokeStyle = '#fff'; g.lineWidth = 1.5; g.beginPath(); g.arc(0.02 * s, 0.045 * s, lr, 0, 7); g.fill(); g.stroke();
@@ -155,7 +159,7 @@ function paintRobot(g, px, py, ang, s, led, fire = -1, glow = 0) {
 }
 /* Датчиктің атылу фазасы: анимация 1,5 с циклмен, әр датчикке 0,3 с */
 const PING = 1.5;
-function pingPhase(now) { const ph = (now / 1000 % PING) / PING * 5; const i = Math.floor(ph); return { i, p: ph - i }; }
+function pingPhase(now) { const ph = (now / 1000 % PING) / PING * 6; const i = Math.floor(ph); return { i, p: ph - i }; }   // 0–4 виртуал бағыттар, 5 — артқы
 function ripple(g, x, y, a, d, p, s, c) { // a — экрандағы бағыт
   const cone = NAV.ROBOT.cone, out = p < 0.5, far = d >= NAV.ROBOT.range - 1e-3;
   const R = out ? (p / 0.5) * d : far ? -1 : d * (1 - (p - 0.5) / 0.5);
@@ -270,20 +274,27 @@ function draw(now = performance.now()) {
   drawMovers(g, sim);
   const ph = pingPhase(now);
   if ($('L_sonar').checked) {
-    for (let i = 0; i < 5; i++) {
-      const p0 = sim.sensorPose(i), off = NAV.ROBOT.sonarOff * (RK - 1), p = { x: p0.x + Math.cos(p0.a) * off, y: p0.y + Math.sin(p0.a) * off, a: p0.a }, d = sim.read[i], cone = NAV.ROBOT.cone, c = sonarColor(d);
+    const off = NAV.ROBOT.sonarOff * (RK - 1), R = NAV.ROBOT;
+    const fan = (rel, d, cw, a0, label, rip) => {
+      const p0 = sim.beamPose(rel), p = { x: p0.x + Math.cos(p0.a) * off, y: p0.y + Math.sin(p0.a) * off, a: p0.a }, c = sonarColor(d);
       const gr = g.createRadialGradient(X(p.x), Y(p.y), 0, X(p.x), Y(p.y), Math.max(1, d * S));
-      gr.addColorStop(0, alpha(c, d >= NAV.ROBOT.range ? 0.1 : 0.22)); gr.addColorStop(1, alpha(c, 0.03));
-      g.fillStyle = gr; g.beginPath(); g.moveTo(X(p.x), Y(p.y)); g.arc(X(p.x), Y(p.y), d * S, -(p.a + cone), -(p.a - cone)); g.closePath(); g.fill();
-      if (d < NAV.ROBOT.range) { g.strokeStyle = c; g.lineWidth = 2.5; g.beginPath(); g.arc(X(p.x), Y(p.y), d * S, -(p.a + cone), -(p.a - cone)); g.stroke(); }
-      if (i === ph.i) ripple(g, X(p.x), Y(p.y), p.a, d, ph.p, S, col['--sig']);
-      if (st.cam === 'follow') {
+      gr.addColorStop(0, alpha(c, (d >= R.range ? 0.1 : 0.22) * a0)); gr.addColorStop(1, alpha(c, 0.03 * a0));
+      g.fillStyle = gr; g.beginPath(); g.moveTo(X(p.x), Y(p.y)); g.arc(X(p.x), Y(p.y), d * S, -(p.a + cw), -(p.a - cw)); g.closePath(); g.fill();
+      if (d < R.range) { g.globalAlpha = a0; g.strokeStyle = c; g.lineWidth = 2.5; g.beginPath(); g.arc(X(p.x), Y(p.y), d * S, -(p.a + cw), -(p.a - cw)); g.stroke(); g.globalAlpha = 1; }
+      if (rip) ripple(g, X(p.x), Y(p.y), p.a, d, ph.p, S, col['--sig']);
+      if (label && st.cam === 'follow') {
         const lx = X(p.x) + Math.cos(p.a) * Math.min(d, 1.1) * S, ly = Y(p.y) - Math.sin(p.a) * Math.min(d, 1.1) * S;
         g.font = '700 13px Archivo, system-ui, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
-        g.lineWidth = 4; g.strokeStyle = col['--floor']; const tx = d >= NAV.ROBOT.range ? '> 4 м' : fmt(d) + ' м';
+        g.lineWidth = 4; g.strokeStyle = col['--floor']; const tx = d >= R.range ? '> 4 м' : fmt(d) + ' м';
         g.strokeText(tx, lx, ly); g.fillStyle = c; g.fillText(tx, lx, ly);
       }
-    }
+    };
+    fan(R.side[0], sim.side[0], R.cone, 1, true, ph.i === 0); fan(R.side[1], sim.side[1], R.cone, 1, true, ph.i === 4); fan(R.rear, sim.rear, R.cone, 1, true, ph.i === 5);
+    R.radar.forEach((a, k) => { const age = sim.t - sim.radT[k]; if (age <= R.stale) fan(a, sim.radD[k], 7.5 * NAV.D2R, 1 - age / R.stale * 0.7, false, false); });
+    // радардың ағымдағы сәулесі
+    const k = sim.radLast, p0 = sim.beamPose(R.radar[k]), d = Math.min(sim.radD[k], 2.5);
+    g.strokeStyle = col['--sig']; g.lineWidth = 2; g.setLineDash([6, 5]); g.beginPath(); g.moveTo(X(p0.x), Y(p0.y)); g.lineTo(X(p0.x + Math.cos(p0.a) * d), Y(p0.y + Math.sin(p0.a) * d)); g.stroke(); g.setLineDash([]);
+    if (st.cam === 'follow') fan(R.radar[k], sim.radD[k], R.cone, 0, true, ph.i >= 1 && ph.i <= 3);
   }
   if (showA) {
     if (algo === 'apf' && V.F) {
@@ -306,7 +317,7 @@ function draw(now = performance.now()) {
   }
   if (sim.colliding) { g.strokeStyle = col['--bad']; g.lineWidth = 3; g.beginPath(); g.arc(X(r.x), Y(r.y), (NAV.ROBOT.R * RK + 0.05) * S, 0, 7); g.stroke(); }
   const danger = Math.min(...sim.read) < 0.3;
-  paintRobot(g, X(r.x), Y(r.y), r.th, S * RK, danger || sim.colliding ? col['--bad'] : ac(), $('L_sonar').checked ? ph.i : -1, 0.5 + 0.5 * Math.sin(now / 200));
+  paintRobot(g, X(r.x), Y(r.y), r.th, S * RK, danger || sim.colliding ? col['--bad'] : ac(), $('L_sonar').checked && ph.i >= 1 && ph.i <= 3 ? 1 : -1, 0.5 + 0.5 * Math.sin(now / 200), NAV.ROBOT.radar[sim.radLast]);
 }
 cv.addEventListener('click', e => {
   const b = cv.getBoundingClientRect(), x = (e.clientX - b.left - OX) / S, y = NAV.H - (e.clientY - b.top - OY) / S;
@@ -318,11 +329,12 @@ cv.addEventListener('click', e => {
 
 /* ===== датчиктер панелі ===== */
 const scv = $('scv'), sctx = scv.getContext('2d'), tgcv = $('tgcv'), tgctx = tgcv.getContext('2d');
-const SDEG = ['−90°', '−45°', '0°', '+45°', '+90°'];
+const SDEG = ['−90°', '−45°', '0°', '+45°', '+90°', '180°'];
+const sRead = (sim, i) => i === 5 ? sim.rear : sim.read[i];
 function buildSensorRows() {
   const D = I18N[lang];
   $('srows').innerHTML = `<div class="srow" style="padding-top:0"><span class="nm" style="color:var(--mut);font-size:13px">${lang === 'kk' ? 'Датчик' : 'Датчик'}</span><span class="v" style="color:var(--mut);font-size:13px">d, м</span><span class="v" style="color:var(--mut);font-size:13px">t<sub>echo</sub>, мкс</span></div>` +
-    [4, 3, 2, 1, 0].map(i => `<div class="srow" id="sr${i}"><span class="nm">${D.s_dir[i]}<small id="ss${i}">${SDEG[i]}</small></span><span class="v" id="sd${i}">0</span><span class="v" id="st${i}">0</span><span class="meter"><i id="sm${i}"></i></span></div>`).join('');
+    [4, 3, 2, 1, 0, 5].map(i => `<div class="srow" id="sr${i}"><span class="nm">${D.s_dir[i]}<small id="ss${i}">${SDEG[i]}</small></span><span class="v" id="sd${i}">0</span><span class="v" id="st${i}">0</span><span class="meter"><i id="sm${i}"></i></span></div>`).join('');
 }
 function sensorState(d) { return d >= NAV.ROBOT.range ? t('s_free') : d < 0.35 ? t('s_danger') : d < 0.8 ? t('s_near') : t('s_far'); }
 function drawSensors(now) {
@@ -334,31 +346,35 @@ function drawSensors(now) {
   for (const rr of [0.5, 1, 1.5, 2]) { g.beginPath(); g.arc(cx, cy, rr * s, Math.PI, 0); g.stroke(); }
   g.lineWidth = 3; g.strokeStyle = col['--floor'];
   for (const rr of [0.5, 1, 1.5, 2]) { const a = Math.PI * 0.62, lx = cx + Math.cos(a) * rr * s, ly = cy - Math.sin(a) * rr * s; g.textAlign = 'center'; g.strokeText(fmt(rr, 1) + ' м', lx, ly); g.fillStyle = col['--mut']; g.fillText(fmt(rr, 1) + ' м', lx, ly); }
-  for (let i = 0; i < 5; i++) {
-    const a = Math.PI / 2 + NAV.ROBOT.sonar[i], d = sim.read[i], dd = Math.min(d, dmax), c = sonarColor(d), cone = NAV.ROBOT.cone;
+  const R = NAV.ROBOT, k0 = sim.radLast;
+  const pfan = (rel, d, cw, a0, label, rip) => {
+    const a = Math.PI / 2 + rel, dd = Math.min(d, dmax), c = sonarColor(d);
     const ox = cx + Math.cos(a) * 0.106 * s * 2.2, oy = cy - Math.sin(a) * 0.106 * s * 2.2;
-    const gr = g.createRadialGradient(ox, oy, 0, ox, oy, dd * s); gr.addColorStop(0, alpha(c, i === ph.i ? 0.32 : 0.2)); gr.addColorStop(1, alpha(c, 0.04));
-    g.fillStyle = gr; g.beginPath(); g.moveTo(ox, oy); g.arc(ox, oy, dd * s, -a - cone, -a + cone); g.closePath(); g.fill();
-    if (d < dmax) { g.strokeStyle = c; g.lineWidth = 4; g.beginPath(); g.arc(ox, oy, dd * s, -a - cone, -a + cone); g.stroke(); }
-    if (i === ph.i) ripple(g, ox, oy, a, dd + (d >= NAV.ROBOT.range ? 0 : 0), ph.p, s, col['--sig']);
-    const lx = ox + Math.cos(a) * (dd * s + 18), ly = oy - Math.sin(a) * (dd * s + 18);
-    g.font = '700 13px Archivo, system-ui, sans-serif'; g.textAlign = 'center'; g.lineWidth = 4; g.strokeStyle = col['--floor'];
-    const tx = d >= NAV.ROBOT.range ? '> 4 м' : d > dmax ? fmt(d) + ' м' : fmt(d) + ' м';
-    const px = Math.max(26, Math.min(w - 26, lx)), py = Math.max(10, Math.min(h - 10, ly));
-    g.strokeText(tx, px, py); g.fillStyle = c; g.fillText(tx, px, py);
-  }
-  paintRobot(g, cx, cy, Math.PI / 2, s * 2.2, col[ALG[st.algo].c], ph.i, 0.5 + 0.5 * Math.sin(now / 200));
-  for (let i = 0; i < 5; i++) {
-    const d = sim.read[i], te = 2 * Math.min(d, NAV.ROBOT.range) / 343 * 1e6;
+    const gr = g.createRadialGradient(ox, oy, 0, ox, oy, Math.max(1, dd * s)); gr.addColorStop(0, alpha(c, 0.24 * a0)); gr.addColorStop(1, alpha(c, 0.04 * a0));
+    g.fillStyle = gr; g.beginPath(); g.moveTo(ox, oy); g.arc(ox, oy, dd * s, -a - cw, -a + cw); g.closePath(); g.fill();
+    if (d < dmax) { g.globalAlpha = a0; g.strokeStyle = c; g.lineWidth = 4; g.beginPath(); g.arc(ox, oy, dd * s, -a - cw, -a + cw); g.stroke(); g.globalAlpha = 1; }
+    if (rip) ripple(g, ox, oy, a, dd, ph.p, s, col['--sig']);
+    if (label) {
+      const lx = ox + Math.cos(a) * (dd * s + 18), ly = oy - Math.sin(a) * (dd * s + 18);
+      g.font = '700 13px Archivo, system-ui, sans-serif'; g.textAlign = 'center'; g.lineWidth = 4; g.strokeStyle = col['--floor'];
+      const tx = d >= R.range ? '> 4 м' : fmt(d) + ' м', px = Math.max(26, Math.min(w - 26, lx)), py = Math.max(10, Math.min(h - 10, ly));
+      g.strokeText(tx, px, py); g.fillStyle = c; g.fillText(tx, px, py);
+    }
+  };
+  R.radar.forEach((a, k) => { const age = sim.t - sim.radT[k]; if (age <= R.stale) pfan(a, sim.radD[k], 7.5 * NAV.D2R, 1 - age / R.stale * 0.7, k === k0, k === k0); });
+  pfan(R.side[0], sim.side[0], R.cone, 1, true, ph.i === 0); pfan(R.side[1], sim.side[1], R.cone, 1, true, ph.i === 4);
+  paintRobot(g, cx, cy, Math.PI / 2, s * 2.2, col[ALG[st.algo].c], 1, 0.5 + 0.5 * Math.sin(now / 200), R.radar[k0]);
+  for (let i = 0; i < 6; i++) {
+    const d = sRead(sim, i), te = 2 * Math.min(d, NAV.ROBOT.range) / 343 * 1e6;
     $('sd' + i).textContent = d >= NAV.ROBOT.range ? '> 4' : fmt(d);
     $('st' + i).textContent = d >= NAV.ROBOT.range ? '> 23 300' : Math.round(te).toLocaleString('ru-RU');
-    $('ss' + i).textContent = SDEG[i] + ' · ' + sensorState(d);
+    $('ss' + i).textContent = SDEG[i] + (i >= 1 && i <= 3 ? ' · ' + I18N[lang].lv_radar_t : '') + ' · ' + sensorState(d);
     const m = $('sm' + i); m.style.width = (Math.min(d, 4) / 4 * 100) + '%'; m.style.background = sonarColor(d);
     $('sr' + i).classList.toggle('fire', i === ph.i);
   }
   // TRIG / ECHO уақыт диаграммасы
   const tw = fit(tgcv, tgctx), G = tgctx, W2 = tw.w, H2 = tw.h; G.clearRect(0, 0, W2, H2);
-  const d = sim.read[ph.i], far = d >= NAV.ROBOT.range, te = 2 * Math.min(d, NAV.ROBOT.range) / 343 * 1e6;
+  const d = sRead(sim, ph.i), far = d >= NAV.ROBOT.range, te = 2 * Math.min(d, NAV.ROBOT.range) / 343 * 1e6;
   const L = 58, Rr = W2 - 12, Tmax = 25000, xs = v => L + v / Tmax * (Rr - L), prog = ph.p;
   G.font = '600 13px Archivo, system-ui, sans-serif'; G.textBaseline = 'middle';
   const rowT = 42, rowE = 74, hi = 14, cur = prog * Tmax;

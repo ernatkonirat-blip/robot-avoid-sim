@@ -12,13 +12,17 @@ const NAV = (() => {
     return u;
   }
 
-  /* ---------- Робот: 4WD, skid-steer, ESP32 + L298N + 5×HC-SR04 ---------- */
+  /* ---------- Робот: 4WD, skid-steer, ESP32 + L298N + 4×HC-SR04 (бүйірде 2, артта 1, алдында SG90 радар) ---------- */
   const ROBOT = {
     R: 0.17,          // қоршаушы шеңбер радиусы, м (шасси 0.26 × 0.20 м)
     r: 0.0325,        // дөңгелек радиусы, м
     b: 0.17,          // сол/оң дөңгелек жұптары арасы, м
     vmax: 0.45, wmax: 2.6, amax: 0.9, alpha: 7.0,
-    sonar: [-90, -45, 0, 45, 90].map(a => a * D2R),
+    sonar: [-90, -45, 0, 45, 90].map(a => a * D2R),   // алгоритмдер көретін 5 «виртуал» бағыт
+    side: [-90, 90].map(a => a * D2R), rear: Math.PI, // бекітілген датчиктер
+    radar: [-60, -45, -30, -15, 0, 15, 30, 45, 60].map(a => a * D2R),   // SG90 радар бағыттары
+    slot: 0.05,       // бір өлшеу уақыты, с: кезек [артқы+радар, оң, артқы+радар, сол]
+    stale: 1.5,       // радар секторы осыдан ескі болса — есепке алынбайды, с
     sonarOff: 0.11,   // сенсор центрден қашықтығы
     range: 4.0, rmin: 0.02, cone: 15 * D2R
   };
@@ -139,6 +143,11 @@ const NAV = (() => {
       }) : [];
       this.updMovers(0);
       this.read = new Array(5).fill(ROBOT.range);
+      // физикалық өлшеулер: оң, сол, артқы; радар секторлары
+      this.side = [ROBOT.range, ROBOT.range]; this.rear = ROBOT.range;
+      this.radD = new Array(9).fill(ROBOT.range); this.radT = new Array(9).fill(-1e9); this.radI = 4; this.radLast = 4; this.radDir = 1; this.slotI = 0; this.sclk = 0;
+      this.prevRad = new Array(9).fill(-1); this.radP = new Array(9).fill(null); this.prevPhys = [-1, -1, -1]; this.pend = [];
+      this.safe = { side: 0, until: -1, back: -1 };
       this.trail = [[this.rb.x, this.rb.y]];
       this.events = [];
       this.M = { L: 0, T: 0, tp: 0, tpMax: 0, steps: 0, dmin: Infinity, Nc: 0, eg: 0, E: 0, smooth: 0 };
@@ -149,7 +158,7 @@ const NAV = (() => {
       this.bestDg = Infinity; this.bestT = 0;
       this.Ldirect = hyp(this.goal.x - this.rb.x, this.goal.y - this.rb.y);
       this.algoInit();
-      this.sense();
+      this.sense(true);
     }
     log(k, a = {}, kind = 'info') { this.events.push({ t: this.t, k, a, kind }); }
 
@@ -171,14 +180,54 @@ const NAV = (() => {
       const a = this.rb.th + ROBOT.sonar[i];
       return { x: this.rb.x + ROBOT.sonarOff * Math.cos(a), y: this.rb.y + ROBOT.sonarOff * Math.sin(a), a };
     }
-    sense() { // HC-SR04: конус ішіндегі ең жақын шағылу + шу
-      for (let i = 0; i < 5; i++) {
-        const s = this.sensorPose(i); let d = Infinity;
-        for (const k of [-1, -0.5, 0, 0.5, 1]) d = Math.min(d, this.cast(s.x, s.y, s.a + k * ROBOT.cone));
-        if (d > ROBOT.range) d = ROBOT.range;
-        else d = clamp(d + this.rand.gauss() * this.c.noise * (1 + d), ROBOT.rmin, ROBOT.range);
-        this.read[i] = d;
+    beamPose(rel) {
+      const a = this.rb.th + rel;
+      return { x: this.rb.x + ROBOT.sonarOff * Math.cos(a), y: this.rb.y + ROBOT.sonarOff * Math.sin(a), a };
+    }
+    measure(rel) { // HC-SR04: конус ішіндегі ең жақын шағылу + шу
+      const s = this.beamPose(rel); let d = Infinity;
+      for (const k of [-1, -0.5, 0, 0.5, 1]) d = Math.min(d, this.cast(s.x, s.y, s.a + k * ROBOT.cone));
+      if (d > ROBOT.range) d = ROBOT.range;
+      else d = clamp(d + this.rand.gauss() * this.c.noise * (1 + d), ROBOT.rmin, ROBOT.range);
+      // картаға жазу: робот тез бұрылмаса ғана; кедергі — сол бағытта екі рет қатар бірдей өлшенсе (прошивкадағыдай)
+      return { s, d };
+    }
+    radarAng() { return ROBOT.radar[this.radI]; }
+    slotRun() { // прошивкадағы кезек: [артқы+радар] → оң → [артқы+радар] → сол
+      const g = [2, 0, 2, 1][this.slotI], calm = Math.abs(this.rb.w) < 60 * D2R;
+      const push = (m, prev, tol) => { const hit = m.d < ROBOT.range - 0.05 && prev > 0 && prev < ROBOT.range && Math.abs(m.d - prev) < tol; if (calm) this.pend.push({ x: m.s.x, y: m.s.y, a: m.s.a, d: m.d, hit }); };
+      if (g === 2) {
+        const mr = this.measure(ROBOT.rear); push(mr, this.prevPhys[2], 0.10); this.prevPhys[2] = mr.d; this.rear = mr.d;
+        const k = this.radI, mk = this.measure(ROBOT.radar[k]); this.radLast = k; push(mk, this.prevRad[k], 0.15); this.prevRad[k] = mk.d;
+        this.radD[k] = mk.d; this.radT[k] = this.t;
+        this.radP[k] = mk.d < ROBOT.range - 0.05 ? { x: mk.s.x + mk.d * Math.cos(mk.s.a), y: mk.s.y + mk.d * Math.sin(mk.s.a) } : null;
+        this.radI += this.radDir; if (this.radI >= 8 || this.radI <= 0) this.radDir = -this.radDir;
+      } else {
+        const mi = this.measure(ROBOT.side[g]); push(mi, this.prevPhys[g], 0.10); this.prevPhys[g] = mi.d; this.side[g] = mi.d;
       }
+      this.slotI = (this.slotI + 1) % 4;
+      this.virtual();
+    }
+    virtual() { // радар секторлары → −45°, 0°, +45° виртуал датчиктер (прошивкадағы zoneMin)
+      // Радар нүктелері әлемдік координатта сақталады да, роботтың ағымдағы орнына қайта есептеледі:
+      // робот бұрылса немесе жылжыса, ескі өлшеу басқа бағытқа «көшеді» — бағыт қатесі болмайды
+      const r = this.rb, cone = 7.5;
+      const z = (a0, a1) => {
+        let m = ROBOT.range;
+        for (let k = 0; k < 9; k++) {
+          const P = this.radP[k]; if (!P || this.t - this.radT[k] > ROBOT.stale) continue;
+          const dx = P.x - r.x, dy = P.y - r.y, rel = wrap(Math.atan2(dy, dx) - r.th) / D2R;
+          if (rel >= a0 - cone && rel <= a1 + cone) m = Math.min(m, Math.max(ROBOT.rmin, hyp(dx, dy) - ROBOT.sonarOff));
+        }
+        return m;
+      };
+      this.read[0] = this.side[0]; this.read[4] = this.side[1];
+      this.read[1] = z(-60, -30); this.read[2] = z(-15, 15); this.read[3] = z(30, 60);
+    }
+    sense(init) {
+      if (init) { for (let k = 0; k < 40; k++) this.slotRun(); this.pend = []; return; }   // іске қосылғанда толық сканер (робот тұрып тұр)
+      this.sclk += this.dt;
+      while (this.sclk >= ROBOT.slot - 1e-9) { this.sclk -= ROBOT.slot; this.slotRun(); }
     }
     hitPoint(i) { const s = this.sensorPose(i), d = this.read[i]; return { x: s.x + d * Math.cos(s.a), y: s.y + d * Math.sin(s.a), d }; }
 
@@ -249,20 +298,71 @@ const NAV = (() => {
 
     himm() {
       const gs = this.gs, gw = this.gw, gh = this.gh, G = this.grid;
-      // HIMM: сенсор осі бойымен −1, шағылу ұяшығы +3
-      for (let i = 0; i < 5; i++) {
-        const s = this.sensorPose(i), d = this.read[i], ca = Math.cos(s.a), sa = Math.sin(s.a);
-        const lim = Math.min(d, 2.5);
+      // HIMM: сәуле бойымен −1, шағылу ұяшығы +3 (тек екі рет расталған өлшеу)
+      for (const b of this.pend) {
+        const ca = Math.cos(b.a), sa = Math.sin(b.a), d = b.d;
+        const lim = Math.min(b.hit ? d : Math.max(0, d - 0.15), 2.5);
         for (let t = 0.05; t < lim - 0.06; t += gs * 0.9) {
-          const cx = Math.floor((s.x + t * ca) / gs), cy = Math.floor((s.y + t * sa) / gs);
+          const cx = Math.floor((b.x + t * ca) / gs), cy = Math.floor((b.y + t * sa) / gs);
           if (cx < 0 || cy < 0 || cx >= gw || cy >= gh) break;
           const k = cy * gw + cx; if (G[k] > 0) G[k]--; this.seen[k] = 1;
         }
-        if (d < ROBOT.range - 0.05 && d < 2.5) {
-          const cx = Math.floor((s.x + d * ca) / gs), cy = Math.floor((s.y + d * sa) / gs);
+        if (b.hit && d < 2.5) {
+          const cx = Math.floor((b.x + d * ca) / gs), cy = Math.floor((b.y + d * sa) / gs);
           if (cx >= 0 && cy >= 0 && cx < gw && cy < gh) { const k = cy * gw + cx; G[k] = Math.min(15, G[k] + 3); this.seen[k] = 1; }
         }
       }
+      this.pend = [];
+    }
+
+    // Датчик нүктелері робот жүйесінде: x — алға, y — солға (радар нүктелері + бүйір + артқы)
+    localPts() {
+      const r = this.rb, c = Math.cos(r.th), sn = Math.sin(r.th), out = [];
+      const add = (wx, wy) => { const dx = wx - r.x, dy = wy - r.y; out.push({ x: dx * c + dy * sn, y: -dx * sn + dy * c }); };
+      for (let k = 0; k < 9; k++) { const P = this.radP[k]; if (P && this.t - this.radT[k] <= ROBOT.stale) add(P.x, P.y); }
+      const own = (rel, d) => { if (d < ROBOT.range - 0.05) { const o = ROBOT.sonarOff + d; out.push({ x: o * Math.cos(rel), y: o * Math.sin(rel) }); } };
+      own(ROBOT.side[0], this.side[0]); own(ROBOT.side[1], this.side[1]); own(ROBOT.rear, this.rear);
+      return out;
+    }
+    frontClear() {   // алдыңғы «дәліздегі» (ені 2 × 0,18 м) ең жақын нүктеге дейін, датчиктен есептегенде
+      let m = ROBOT.range;
+      for (const p of this.localPts()) if (p.x > 0 && Math.abs(p.y) < 0.18) m = Math.min(m, p.x - ROBOT.sonarOff);
+      return Math.max(0, m);
+    }
+    // Соқтығысудан қорғау қабаты (прошивкадағы safetyLayer). Роботтың алдындағы «дәлізге» (ені 2 × 0,18 м)
+    // түскен нүктелерді ғана кедергі деп санайды, сондықтан бүйірдегі бұрыштар бекер тоқтатпайды.
+    safety(u) {
+      const S = this.safe, t = this.t, P = this.localPts(), HW = 0.18, FR = 0.13;
+      let gap = Infinity, gapB = Infinity, lOpen = ROBOT.range, rOpen = ROBOT.range, sideL = Infinity, sideR = Infinity;
+      for (const p of P) {
+        if (p.x > 0 && Math.abs(p.y) < HW) gap = Math.min(gap, p.x - FR);
+        if (p.x < 0 && Math.abs(p.y) < HW) gapB = Math.min(gapB, -p.x - FR);
+        if (p.x > -0.05) { const d = Math.hypot(p.x, p.y); if (p.y > 0) lOpen = Math.min(lOpen, d); else rOpen = Math.min(rOpen, d); }
+        if (Math.abs(p.x) < 0.16) { if (p.y > 0) sideL = Math.min(sideL, p.y); else sideR = Math.min(sideR, -p.y); }
+      }
+      this.safeGap = gap;
+      const rearBlocked = gapB < 0.06, open = lOpen >= rOpen ? 1 : -1;
+      let v = u.v, w = u.w;
+      if (t < S.back) { if (rearBlocked) { v = 0; w = S.side * 1.2; } else { v = -0.08; w = S.side * 0.6; } return { v, w, safe: 'back' }; }
+      if (gap < 0.05) {                                   // өте жақын: кері шегіну
+        S.back = t + 0.5; S.side = S.side || open;
+        if (!this.lastAvoid || t - this.lastAvoid > 1.5) { this.lastAvoid = t; this.log('avoid', { d: gap }, 'warn'); }
+        return { v: rearBlocked ? 0 : -0.08, w: rearBlocked ? S.side * 1.2 : 0, safe: 'back' };
+      }
+      const stopD = 0.12 + Math.max(0, this.rb.v) * 0.4;
+      let st = '';
+      if (gap < stopD) {                                  // алдыңғы дәліз бос емес: алға жүрмей, бұрылу
+        if (v > 0) v = 0;
+        if (!S.side || t > S.until) S.side = open;
+        S.until = t + 0.8;
+        if (Math.abs(w) < 0.6) w = 1.3 * S.side;
+        st = 'turn';
+      } else {
+        if (t > S.until) S.side = 0;
+        if (gap < 0.40 && v > 0) v *= clamp((gap - stopD) / (0.40 - stopD), 0.3, 1);   // жақындағанда баяулау
+      }
+      if (sideL < 0.24) w -= 0.6; if (sideR < 0.24) w += 0.6;   // бүйірден тым жақын
+      return { v, w, safe: st };
     }
 
     ctrlVFH() {
@@ -319,6 +419,15 @@ const NAV = (() => {
       return { v, w: 3.0 * e, note: { k: 'n_vfh', a: { kt, ks: best, nv: cands.length } } };
     }
 
+    // Робот құрған картада a бағыты бойынша L қашықтыққа дейін кедергі жоқ па (ені ±0,15 м)
+    gridClear(a, L) {
+      const r = this.rb, gs = this.gs, gw = this.gw, gh = this.gh, G = this.grid, ca = Math.cos(a), sa = Math.sin(a);
+      for (let t = ROBOT.R; t <= L; t += gs * 0.5) for (const o of [-0.15, 0, 0.15]) {
+        const x = r.x + t * ca - o * sa, y = r.y + t * sa + o * ca, cx = Math.floor(x / gs), cy = Math.floor(y / gs);
+        if (cx < 0 || cy < 0 || cx >= gw || cy >= gh || G[cy * gw + cx] >= 3) return false;
+      }
+      return true;
+    }
     ctrlBug() {
       const r = this.rb, b = this.bs, p = this.p, g = this.goal, R = this.read;
       const dg = hyp(g.x - r.x, g.y - r.y), ag = Math.atan2(g.y - r.y, g.x - r.x);
@@ -328,7 +437,7 @@ const NAV = (() => {
         // мақсат бағытындағы кедергіні тексеру
         const e = wrap(ag - r.th);
         if (ahead < p.dhit && Math.abs(e) < 0.6) {
-          b.mode = 'FOLLOW'; b.hit = { x: r.x, y: r.y }; b.dHit = dg; b.travelled = 0; b.hits.push(b.hit);
+          b.mode = 'FOLLOW'; b.hit = { x: r.x, y: r.y }; b.dHit = dg; b.travelled = 0; b.sPrev = null; b.hits.push(b.hit);
           this.log('bug_hit', { i: b.hits.length, x: r.x, y: r.y }, 'info');
         } else {
           let v = this.c.vmax * Math.max(0, Math.cos(e)) * clamp((front - 0.1) / 0.5, 0.15, 1);
@@ -337,20 +446,20 @@ const NAV = (() => {
         }
       }
       // FOLLOW: кедергі оң жақта, қашықтық d_w
-      const m0 = b.m0, mx = g.x - m0.x, my = g.y - m0.y, ml = hyp(mx, my);
-      const dLine = Math.abs((r.x - m0.x) * my - (r.y - m0.y) * mx) / ml;
-      const goalAhead = Math.abs(wrap(ag - r.th));
+      const m0 = b.m0, mx = g.x - m0.x, my = g.y - m0.y, ml = hyp(mx, my) || 1e-3;
+      const sLine = ((r.x - m0.x) * my - (r.y - m0.y) * mx) / ml, dLine = Math.abs(sLine);
+      const crossed = b.sPrev != null && Math.sign(sLine) !== Math.sign(b.sPrev);   // m-сызықты кесіп өтті
+      b.sPrev = sLine;
       b.travelled += Math.abs(r.v) * this.dt;
-      if (b.travelled > 0.4 && dLine < 0.12 && dg < b.dHit - 0.15) {
-        // m-сызыққа жетті, мақсатқа жақынырақ: мақсат бағыты бос па?
-        const clear = this.cast(r.x, r.y, ag) - ROBOT.R;
-        if (clear > p.dhit + 0.15 || clear > dg) {
+      if (b.travelled > 0.4 && (dLine < 0.12 || crossed) && dg < b.dHit - 0.15) {
+        // m-сызыққа жетті, мақсатқа жақынырақ: мақсат бағыты бос па? (робот құрған карта бойынша)
+        if (this.gridClear(ag, Math.min(dg, p.dhit + 0.4))) {
           b.mode = 'GOAL'; b.leaves.push({ x: r.x, y: r.y });
           this.log('bug_leave', { i: b.leaves.length }, 'ok');
           return { v: 0, w: 3 * wrap(ag - r.th), note: { k: 'n_bug_leave', a: {} } };
         }
       }
-      if (b.travelled > 1.5 && hyp(r.x - b.hit.x, r.y - b.hit.y) < 0.2) {
+      if (b.travelled > 1.5 && hyp(r.x - b.hit.x, r.y - b.hit.y) < 0.3) {
         if (this.ex) { this.ex.t0 = -1e9; return { v: 0, w: 0 }; }
         if (!this.movers.length || b.retries >= 2) { this.finish(false, 'r_nopath', {}); return { v: 0, w: 0 }; }
         b.retries++; b.mode = 'GOAL'; b.m0 = { x: r.x, y: r.y };
@@ -377,7 +486,6 @@ const NAV = (() => {
         v = this.c.vmax * clamp((R[2] - p.dw) / 0.6, 0.35, 0.85);
         st = 'wall';
       }
-      void goalAhead;
       this.viz = { mode: b.mode };
       return { v, w, note: { k: 'n_bug_follow', a: { st, d: right } } };
     }
@@ -405,7 +513,8 @@ const NAV = (() => {
       this.note = u.note || null;
       if (this.done) return;
       // басқару шектеулері → дөңгелек жылдамдықтары
-      let v = clamp(u.v, 0, this.c.vmax), w = clamp(u.w, -ROBOT.wmax, ROBOT.wmax);
+      const us = this.safety(u); this.safeSt = us.safe;
+      let v = clamp(us.v, -0.1, this.c.vmax), w = clamp(us.w, -ROBOT.wmax, ROBOT.wmax);
       v = clamp(v, r.v - ROBOT.amax * dt, r.v + ROBOT.amax * dt);
       w = clamp(w, r.w - ROBOT.alpha * dt, r.w + ROBOT.alpha * dt);
       let wr = (v + w * ROBOT.b / 2) / ROBOT.r, wl = (v - w * ROBOT.b / 2) / ROBOT.r;
