@@ -32,6 +32,7 @@ class Link:
 
     def __init__(self):
         self.tel = None          # соңғы телеметрия
+        self.imu = False         # MPU-6050 табылды ма
         self.buf = ""
 
     def feed(self, text):
@@ -156,7 +157,12 @@ async def step(link, name, left, right, seconds, expect):
         notes.append("сол жақ айналмауы керек еді — сымдар ауысып кеткен болуы мүмкін")
     if not expect[1] and abs(dr) > 6:
         notes.append("оң жақ айналмауы керек еді — сымдар ауысып кеткен болуы мүмкін")
-    if expect[2] and abs(dth) > 5 and (dth > 0) != (expect[2] > 0):
+    if expect[2] and not link.imu:
+        notes.append("IMU жоқ — бұрылыс бағыты тексерілмеді")
+    elif expect[2] and abs(dth) <= 5:
+        notes.append(f"гироскоп тек {dth:+.1f}° көрсетті: робот шынымен бұрылмады "
+                     "(дөңгелектер тайғанады / қуат аз — --speed 80 көр) немесе гироскоп дұрыс оқылмайды")
+    elif expect[2] and (dth > 0) != (expect[2] > 0):
         notes.append("бұрылыс кері: сайттағы «Бағыттарды тексеру» шеберін қайта жаса")
     print("   " + ("НАЗАР: " + "; ".join(notes) if notes else "дұрыс"))
     return {"name": name, "dl": dl, "dr": dr, "dth": dth, "ok": not notes}
@@ -213,6 +219,7 @@ async def main():
     try:
         await wait_tel(link)
         d = link.tel
+        link.imu = bool(d.get('imu'))
         print(f"\nРобот: {d.get('id')} | IMU: {'бар' if d.get('imu') else 'ЖОҚ'} | режим: {d.get('mode')}")
         if d.get("mode") != "MAN":
             await link.send({"c": "stop"})
