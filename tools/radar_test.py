@@ -126,7 +126,7 @@ async def main():
         await ainput("   Енді роботтың АРТЫНА 20–30 см қашықтыққа қолыңды қой, сосын Enter бас...")
         m = await watch(link, "Артқы 180°", lambda t: t.get("rr"))
         ok = m is not None and 0.1 < m < 0.5
-        res.append(("Артқы датчик", ok, f"медиана {fmt(m).strip()}" + ("" if ok else " — TRIG 18, ECHO 36 сымдарын тексер")))
+        res.append(("Артқы датчик", ok, f"медиана {fmt(m).strip()}" + ("" if ok else " — TRIG 18, ECHO 39 сымдарын тексер")))
 
         # 5. Бүйір датчиктер
         print("\n▸ 5. Бүйір датчиктер")
