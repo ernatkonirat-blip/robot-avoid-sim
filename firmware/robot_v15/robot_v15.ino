@@ -241,6 +241,7 @@ float sonarD[NS]; uint32_t sonarT[NS];                 // виртуал дат�
 float physD[NP]; uint32_t physT[NP];                   // физикалық өлшеулер
 float radD[NRB]; uint32_t radMs[NRB];                  // радар секторлары
 int radIdx = 4, radDir = 1; uint32_t servoMovedMs = 0;
+int radHold = -999;                                    // тексеру: радарды бір бұрышта ұстау (−999 — сканер)
 float rearD = -1;
 uint32_t sonarTrigUs = 0, sonarNextMs = 0; bool sonarWaiting = false; int slot = 0;
 const int SLOTS[4] = {2, 0, 2, 1};                     // 2 — артқы+радар тобы, 0 — оң, 1 — сол
@@ -266,7 +267,12 @@ void servoDeg(float a) {                               // a: робот жүйе
 #endif
   servoMovedMs = millis();
 }
-float radarAng() { return cfg2.radar ? RAD_ANG[radIdx] : 0; }
+float radarAng() { return radHold != -999 ? radHold : cfg2.radar ? RAD_ANG[radIdx] : 0; }
+void radarHold(int a) {                                // a = −999 — сканерге қайту
+  radHold = a == -999 ? -999 : constrain(a, -90, 90);
+  if (radHold != -999) { int bi = 0; for (int b = 1; b < NRB; b++) if (fabs(RAD_ANG[b] - radHold) < fabs(RAD_ANG[bi] - radHold)) bi = b; radIdx = bi; servoDeg(radHold); }
+  else servoDeg(cfg2.radar ? RAD_ANG[radIdx] : 0);
+}
 void sonarInit() {
   for (int k = 0; k < NP; k++) {
     pinMode(P_TRIG[k], OUTPUT); digitalWrite(P_TRIG[k], LOW); pinMode(P_ECHO[k], INPUT); physD[k] = -1; physT[k] = 0;
@@ -325,7 +331,7 @@ void sonarStep() {
           prevP[k] = d;
         }
       }
-      if (g == 2 && cfg2.radar) {                      // келесі радар бағытына бұру
+      if (g == 2 && cfg2.radar && radHold == -999) {   // келесі радар бағытына бұру
         radIdx += radDir; if (radIdx >= NRB - 1 || radIdx <= 0) radDir = -radDir;
         servoDeg(RAD_ANG[radIdx]);
       }
@@ -754,6 +760,10 @@ void handleCmd(const char* j) {
     else if (!strcmp(a, "win")) par.win = v; else if (!strcmp(a, "smax")) par.smax = (int)v; else if (!strcmp(a, "safety")) par.safety = v;
     else if (!strcmp(a, "dw")) par.dw = v; else if (!strcmp(a, "dhit")) par.dhit = v;
     saveAll();
+  } else if (!strcmp(c, "srv")) {                       // {"c":"srv","a":30} — радарды ұстау, «a» жоқ болса — сканер
+    radarHold(jnum(j, "a", v) ? (int)v : -999);
+  } else if (!strcmp(c, "beep")) {                      // {"c":"beep","n":3}
+    float n = 1; jnum(j, "n", n); beep(constrain((int)n, 1, 10));
   } else if (!strcmp(c, "wifi")) {
     char s[40] = "", p[64] = ""; jstr(j, "s", s, sizeof s); jstr(j, "p", p, sizeof p);
     staSsid = s; staPass = p; saveAll(); event("wifi"); delay(300); ESP.restart();
