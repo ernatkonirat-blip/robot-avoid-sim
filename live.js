@@ -245,6 +245,12 @@ function onTel(d) {
       if (!S.pts.slice(-12).some(q => Math.hypot(q[0] - x, q[1] - y) < 0.03)) { S.pts.push([x, y]); if (S.pts.length > 6000) S.pts.shift(); }
     }
   });
+  const M = S.mission && S.mission.m;                                   // жүріс кезінде: L, d_min, қауіп аймағына кіру саны
+  if (M) {
+    const st = Math.hypot(d.x - M.px, d.y - M.py); if (st < 0.5) M.L += st; M.px = d.x; M.py = d.y;
+    const dz = d.zd != null ? d.zd : Math.min(...d.s.filter(v => v > 0)) - 0.06; if (isFinite(dz)) M.dmin = Math.min(M.dmin, Math.max(0, dz));
+    if (d.zn === 1 && M.zPrev !== 1) M.nz++; M.zPrev = d.zn;
+  }
   if (d.ev && d.ev.n !== S.evN) { if (S.evN >= 0 && d.ev.n > 0) { addLog(d.ev.k, d.ev.a, d.ev.b); onEvent(d.ev.k, d.ev.a, d.ev.b, d); } S.evN = d.ev.n; }
   if (d.tst && d.tst[0] !== S.tstN) { S.tstN = d.tst[0]; showTst(); }
   if ((d.mode === 'AUTO' || d.mode === 'MAP') && d.algo !== S.algo) { S.algo = d.algo; buildPar(); }
@@ -303,8 +309,9 @@ function onEvent(k, a, b, d) {
   if (k === 'pl' && WZ.st === 'wl') wzSet('q2');
   if (k === 'pg' && WZ.st === 'wg') { WZ.g = b ? t('lv_wz_gfix') : t('lv_wz_gok'); wzSet('done'); }
   // жүрістер тарихы
-  if (k === 'start') S.mission = { t0: Date.now(), md: 'goal', algo: d.algo, wps: S.wps.slice() };
-  if (k === 'map_start') S.mission = { t0: Date.now(), md: 'map', algo: d.algo, wps: [] };
+  const met = () => ({ L: 0, dmin: Infinity, nz: 0, zPrev: 0, sx: d.x, sy: d.y, px: d.x, py: d.y });   // нақты жүріс көрсеткіштері
+  if (k === 'start') S.mission = { t0: Date.now(), md: 'goal', algo: d.algo, wps: S.wps.slice(), m: met() };
+  if (k === 'map_start') S.mission = { t0: Date.now(), md: 'map', algo: d.algo, wps: [], m: met() };
   if (['done', 'map_done', 'stuck', 'timeout', 'nopath', 'stopped'].includes(k) && S.mission) { setTimeout(() => saveRun(k), 1300); }
 }
 
@@ -317,17 +324,37 @@ function saveRun(res) {
   const m = S.mission || { t0: Date.now(), md: 'manual', algo: S.tel ? S.tel.algo : S.algo, wps: S.wps.slice() };
   let free = 0; if (S.map) for (const c of S.map.cells) if (c) free++;
   const run = { id: Date.now(), ts: Date.now(), md: m.md, algo: m.algo, res, dur: Math.round((Date.now() - m.t0) / 1000), area: S.map ? free * S.map.gs * S.map.gs : 0, nobs: S.obs.length, wps: m.wps, trail: decim(S.trail, 900), map: S.mapRaw || null };
+  if (m.m) {                                                            // көрсеткіштер (6), (9), (10), (13)
+    const M = m.m, d = S.tel, g = m.wps.length ? m.wps[m.wps.length - 1] : null;
+    let Ld = 0, px = M.sx, py = M.sy; for (const [x, y] of m.wps) { Ld += Math.hypot(x - px, y - py); px = x; py = y; }
+    run.met = { T: (Date.now() - m.t0) / 1000, L: M.L, dmin: isFinite(M.dmin) ? M.dmin : null, nz: M.nz,
+      eg: g && d ? Math.hypot(g[0] - d.x, g[1] - d.y) : null, eta: g && M.L > 0.05 ? Math.min(100, Ld / M.L * 100) : null };
+  }
   RUNS.unshift(run); if (RUNS.length > 30) RUNS.length = 30;
   while (!storeRuns(RUNS) && RUNS.length > 1) RUNS.pop();
   S.mission = null; drawRuns();
 }
+const mc = (v, n) => `<td>${v == null ? '–' : fmt(v, n)}</td>`;
+// Әдістер бойынша жиынтық: R_s (11) және орташа мәндер — тек маршрут жүрістері
+function drawStats() {
+  const D2 = D(), T = $('lvStats'), goal = RUNS.filter(r => r.md === 'goal' && r.met);
+  T.tHead.innerHTML = '<tr>' + D2.lv_stats_cols.map((h, i) => `<th${i ? '' : ' style="text-align:left"'}>${h}</th>`).join('') + '</tr>';
+  $('lvStatsW').hidden = !goal.length;
+  const avg = (a, k) => { const v = a.map(r => r.met[k]).filter(x => x != null); return v.length ? v.reduce((p, q) => p + q, 0) / v.length : null; };
+  T.tBodies[0].innerHTML = ['apf', 'vfh', 'bug'].map(al => {
+    const a = goal.filter(r => r.algo === al); if (!a.length) return '';
+    const ok = a.filter(r => r.res === 'done'), dm = a.map(r => r.met.dmin).filter(x => x != null);
+    return `<tr><td style="text-align:left">${al === 'bug' ? 'Bug2' : al.toUpperCase()}</td><td>${a.length}</td><td>${fmt(ok.length / a.length * 100, 0)} %</td>${mc(avg(ok, 'T'), 1)}${mc(avg(ok, 'L'), 2)}${mc(dm.length ? Math.min(...dm) : null, 2)}${mc(avg(a, 'nz'), 1)}${mc(avg(ok, 'eg'), 2)}${mc(avg(ok, 'eta'), 0)}</tr>`;
+  }).join('');
+}
 function drawRuns() {
   const D2 = D(), tb = $('lvRuns').tBodies[0];
   $('lvRuns').tHead.innerHTML = '<tr>' + D2.lv_hist_cols.map((h, i) => `<th${i === 0 ? '' : i >= 5 ? '' : ' style="text-align:left"'}>${h}</th>`).join('') + '</tr>';
-  if (!RUNS.length) { tb.innerHTML = `<tr><td colspan="8" style="text-align:left;color:var(--mut)">${t('lv_hist_none')}</td></tr>`; return; }
+  if (!RUNS.length) { drawStats(); tb.innerHTML = `<tr><td colspan="13" style="text-align:left;color:var(--mut)">${t('lv_hist_none')}</td></tr>`; return; }
+  drawStats();
   tb.innerHTML = RUNS.map((r, i) => {
     const dt = new Date(r.ts), tm = dt.toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit' }) + ' ' + dt.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
-    return `<tr class="${S.viewRun && S.viewRun.id === r.id ? 'on' : ''}"><td>${RUNS.length - i}</td><td style="text-align:left">${tm}</td><td style="text-align:left">${D2.lv_rmode[r.md] || r.md}</td><td style="text-align:left">${r.algo === 'bug' ? 'Bug2' : String(r.algo).toUpperCase()}</td><td style="text-align:left">${D2.lv_res[r.res] || r.res}</td><td>${r.dur} с</td><td>${fmt(r.area, 1)} м²</td><td class="acts"><button data-v="${r.id}">${t('lv_hist_view')}</button> <button data-x="${r.id}" aria-label="${t('lv_hist_del')}"><svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg></button></td></tr>`;
+    return `<tr class="${S.viewRun && S.viewRun.id === r.id ? 'on' : ''}"><td>${RUNS.length - i}</td><td style="text-align:left">${tm}</td><td style="text-align:left">${D2.lv_rmode[r.md] || r.md}</td><td style="text-align:left">${r.algo === 'bug' ? 'Bug2' : String(r.algo).toUpperCase()}</td><td style="text-align:left">${D2.lv_res[r.res] || r.res}</td><td>${r.dur} с</td>${mc(r.met && r.met.L, 2)}${mc(r.met && r.met.dmin, 2)}${r.met ? `<td>${r.met.nz}</td>` : '<td>–</td>'}${mc(r.met && r.met.eg, 2)}${mc(r.met && r.met.eta, 0)}<td>${fmt(r.area, 1)} м²</td><td class="acts"><button data-v="${r.id}">${t('lv_hist_view')}</button> <button data-x="${r.id}" aria-label="${t('lv_hist_del')}"><svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg></button></td></tr>`;
   }).join('');
 }
 $('lvRuns').addEventListener('click', e => {
