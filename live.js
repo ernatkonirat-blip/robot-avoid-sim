@@ -8,6 +8,15 @@ const fill = (s, a = {}) => String(s).replace(/\{(\w+)\}/g, (_, k) => { const v 
 const t = (k, a) => fill(D()[k] ?? k, a);
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
 const SA = [-90, -45, 0, 45, 90];
+const RA = [-60, -45, -30, -15, 0, 15, 30, 45, 60];   // радар бағыттары
+const hasRadar = d => Array.isArray(d.rb);
+// Физикалық сәулелер: [бұрыш, қашықтық]. Радары бар прошивкада — бүйірлер, артқы және радардың ағымдағы сәулесі.
+function beams(d) {
+  if (!hasRadar(d)) return d.s.map((v, i) => [SA[i], v]);
+  const b = [[-90, d.s[0]], [90, d.s[4]], [180, d.rr]], k = RA.indexOf(d.ra);
+  if (d.cfg && d.cfg.radar === 0) b.push([0, d.s[2]]); else if (k >= 0) b.push([d.ra, d.rb[k]]);
+  return b;
+}
 const ALGC = { apf: '--apf', vfh: '--vfh', bug: '--bug' };
 const LEDC = { o: '#3a3d42', b: '#3b82f6', g: '#22c55e', y: '#facc15', r: '#ef4444', w: '#ffffff', c: '#22d3ee', m: '#d946ef' };
 const PAR = {
@@ -222,10 +231,10 @@ function onTel(d) {
   if (S.tr === 'usb' && d.id && !$('lvId').value) $('lvId').value = d.id;
   const last = S.trail[S.trail.length - 1];
   if (!last || Math.hypot(last[0] - d.x, last[1] - d.y) > 0.01) { S.trail.push([d.x, d.y]); if (S.trail.length > 5000) S.trail.shift(); }
-  d.s.forEach((v, i) => {
+  beams(d).forEach(([ang, v]) => {
     if (v > 0 && v < 2.5) {
-      const a = (d.th + SA[i]) * Math.PI / 180, x = d.x + Math.cos(a) * (0.11 + v), y = d.y + Math.sin(a) * (0.11 + v);
-      const q = S.pts[S.pts.length - 1]; if (!q || Math.hypot(q[0] - x, q[1] - y) > 0.03) { S.pts.push([x, y]); if (S.pts.length > 6000) S.pts.shift(); }
+      const a = (d.th + ang) * Math.PI / 180, x = d.x + Math.cos(a) * (0.11 + v), y = d.y + Math.sin(a) * (0.11 + v);
+      if (!S.pts.slice(-12).some(q => Math.hypot(q[0] - x, q[1] - y) < 0.03)) { S.pts.push([x, y]); if (S.pts.length > 6000) S.pts.shift(); }
     }
   });
   if (d.ev && d.ev.n !== S.evN) { if (S.evN >= 0 && d.ev.n > 0) { addLog(d.ev.k, d.ev.a, d.ev.b); onEvent(d.ev.k, d.ev.a, d.ev.b, d); } S.evN = d.ev.n; }
@@ -336,7 +345,10 @@ $('lvExpRuns').onclick = () => {
 const sc = d => d < 0 ? 'var(--mut)' : d < 0.35 ? 'var(--bad)' : d < 0.8 ? 'var(--sig)' : 'var(--ink)';
 function buildSens() {
   const N = D().s_dir;
-  $('lvSens').innerHTML = [4, 3, 2, 1, 0].map(i => `<div class="lsrow"><span>${N[i]} <small style="color:var(--mut)">${SA[i] > 0 ? '+' : SA[i] < 0 ? '−' : ''}${Math.abs(SA[i])}°</small></span><b class="v" id="lsd${i}">–</b><span class="v" id="lst${i}" style="color:var(--mut)">–</span><span class="meter"><i id="lsm${i}"></i></span></div>`).join('');
+  const rad = S.tel && hasRadar(S.tel), ang = i => i === 5 ? '180°' : (SA[i] > 0 ? '+' : SA[i] < 0 ? '−' : '') + Math.abs(SA[i]) + '°';
+  $('lvSens').innerHTML = [4, 3, 2, 1, 0].concat(rad ? [5] : []).map(i => `<div class="lsrow"><span>${N[i]} <small style="color:var(--mut)">${ang(i)}${rad && i >= 1 && i <= 3 ? ' · ' + D().lv_radar_t : ''}</small></span><b class="v" id="lsd${i}">–</b><span class="v" id="lst${i}" style="color:var(--mut)">–</span><span class="meter"><i id="lsm${i}"></i></span></div>`).join('')
+    + (rad ? `<p class="hint" id="lsra" style="margin:4px 0 0"></p>` : '');
+  S.sensRad = rad;
 }
 function mon() {
   const d = S.tel; if (!d) return;
@@ -350,9 +362,12 @@ function mon() {
   $('lvWp2').textContent = d.nwp ? `${Math.min(d.wp + 1, d.nwp)} / ${d.nwp}` : '–';
   $('lvDg').textContent = d.nwp && d.mode === 'AUTO' ? fmt(Math.hypot(d.gx - d.x, d.gy - d.y)) + ' м' : '–';
   $('lvEnc').textContent = d.tl + ' / ' + d.tr; $('lvMot').textContent = d.cl + ' / ' + d.cr;
-  d.s.forEach((v, i) => {
+  if (hasRadar(d) !== !!S.sensRad) buildSens();
+  const rows = d.s.map((v, i) => [i, v, d.te[i]]); if (hasRadar(d)) rows.push([5, d.rr, 0]);
+  if ($('lsra')) $('lsra').textContent = d.cfg && d.cfg.radar === 0 ? D().lv_radar_off : t('lv_radar_ang', { a: (d.ra > 0 ? '+' : '') + d.ra });
+  rows.forEach(([i, v, te]) => {
     $('lsd' + i).textContent = v < 0 ? '> 4 м' : fmt(v) + ' м';
-    $('lst' + i).textContent = d.te[i] ? d.te[i].toLocaleString('ru-RU') + ' мкс' : '–';
+    $('lst' + i).textContent = te ? te.toLocaleString('ru-RU') + ' мкс' : '–';
     const m = $('lsm' + i); m.style.width = (v < 0 ? 100 : Math.min(v, 4) / 4 * 100) + '%'; m.style.background = sc(v);
   });
   for (const b of document.querySelectorAll('[data-lalgo]')) b.setAttribute('aria-pressed', b.dataset.lalgo === (d.mode === 'AUTO' || d.mode === 'MAP' ? d.algo : S.algo));
@@ -437,30 +452,45 @@ function render() {
   }
   // сонар конустары
   const th = d.th * Math.PI / 180;
-  d.s.forEach((v, i) => {
-    const a = th + SA[i] * Math.PI / 180, ox = d.x + 0.11 * Math.cos(a), oy = d.y + 0.11 * Math.sin(a), rr = (v < 0 ? 1.2 : Math.min(v, 4)) * VS, cone = 15 * Math.PI / 180;
+  const cone = (ang, v, w, alpha) => {
+    const a = th + ang * Math.PI / 180, ox = d.x + 0.11 * Math.cos(a), oy = d.y + 0.11 * Math.sin(a), rr = (v < 0 ? 1.2 : Math.min(v, 4)) * VS, cw = w * Math.PI / 180;
     const c = v < 0 ? C['--mut'] : v < 0.35 ? C['--bad'] : v < 0.8 ? C['--sig'] : C['--ink'];
-    g.globalAlpha = v < 0 ? 0.06 : 0.16; g.fillStyle = c; g.beginPath(); g.moveTo(sx(ox), sy(oy)); g.arc(sx(ox), sy(oy), rr, -a - cone, -a + cone); g.closePath(); g.fill();
-    g.globalAlpha = 1; if (v >= 0) { g.strokeStyle = c; g.lineWidth = 2.5; g.beginPath(); g.arc(sx(ox), sy(oy), rr, -a - cone, -a + cone); g.stroke(); }
-  });
+    g.globalAlpha = (v < 0 ? 0.06 : 0.16) * alpha; g.fillStyle = c; g.beginPath(); g.moveTo(sx(ox), sy(oy)); g.arc(sx(ox), sy(oy), rr, -a - cw, -a + cw); g.closePath(); g.fill();
+    g.globalAlpha = alpha; if (v >= 0) { g.strokeStyle = c; g.lineWidth = 2.5; g.beginPath(); g.arc(sx(ox), sy(oy), rr, -a - cw, -a + cw); g.stroke(); }
+    g.globalAlpha = 1;
+  };
+  if (!hasRadar(d)) d.s.forEach((v, i) => cone(SA[i], v, 15, 1));
+  else {
+    cone(-90, d.s[0], 15, 1); cone(90, d.s[4], 15, 1); cone(180, d.rr, 15, 1);
+    if (d.cfg && d.cfg.radar === 0) cone(0, d.s[2], 15, 1);
+    else {
+      RA.forEach((ang, k) => cone(ang, d.rb[k], 7.5, 0.75));                  // радар секторлары
+      const a = th + d.ra * Math.PI / 180, ox = d.x + 0.11 * Math.cos(th), oy = d.y + 0.11 * Math.sin(th), k = RA.indexOf(d.ra), v = k >= 0 ? d.rb[k] : -1, L2 = (v > 0 ? Math.min(v, 4) : 1.2) * VS;
+      g.strokeStyle = C['--sig']; g.lineWidth = 2; g.setLineDash([6, 5]); g.beginPath(); g.moveTo(sx(ox), sy(oy)); g.lineTo(sx(ox) + Math.cos(a) * L2, sy(oy) - Math.sin(a) * L2); g.stroke(); g.setLineDash([]);
+    }
+  }
   // алгоритм күйі
   if ((d.mode === 'AUTO' || d.mode === 'MAP') && d.algo === 'apf' && d.f) { const k = 0.4 * VS, L2 = Math.hypot(d.f[0], d.f[1]) || 1; arrow(sx(d.x), sy(d.y), d.f[0] / L2 * k, -d.f[1] / L2 * k, C['--ink']); }
   if ((d.mode === 'AUTO' || d.mode === 'MAP') && d.algo === 'vfh' && d.ks >= 0) { const a = d.ks * Math.PI / 180; arrow(sx(d.x), sy(d.y), Math.cos(a) * 0.5 * VS, -Math.sin(a) * 0.5 * VS, C['--ink']); }
   // робот
-  robot(sx(d.x), sy(d.y), th, Math.max(VS, 110), LEDC[d.led] || LEDC.o);
+  robot(sx(d.x), sy(d.y), th, Math.max(VS, 110), LEDC[d.led] || LEDC.o, hasRadar(d) ? (d.cfg && d.cfg.radar === 0 ? 0 : d.ra) : null);
 }
 function arrow(x, y, dx, dy, c) {
   const L2 = Math.hypot(dx, dy); if (L2 < 3) return; const ux = dx / L2, uy = dy / L2, h = 10;
   g.strokeStyle = g.fillStyle = c; g.lineWidth = 3; g.beginPath(); g.moveTo(x, y); g.lineTo(x + dx - ux * h * .6, y + dy - uy * h * .6); g.stroke();
   g.beginPath(); g.moveTo(x + dx, y + dy); g.lineTo(x + dx - ux * h - uy * h * .5, y + dy - uy * h + ux * h * .5); g.lineTo(x + dx - ux * h + uy * h * .5, y + dy - uy * h - ux * h * .5); g.closePath(); g.fill();
 }
-function robot(x, y, th, s, led) {
+function robot(x, y, th, s, led, ra) {
   g.save(); g.translate(x, y); g.rotate(-th);
   g.fillStyle = 'rgba(0,0,0,.22)'; g.beginPath(); g.ellipse(2, 3, 0.15 * s, 0.13 * s, 0, 0, 7); g.fill();
   g.fillStyle = '#17191c'; for (const [wx, wy] of [[-0.075, 0.118], [0.075, 0.118], [-0.075, -0.118], [0.075, -0.118]]) { g.beginPath(); g.roundRect((wx - 0.034) * s, (wy - 0.017) * s, 0.068 * s, 0.034 * s, 3); g.fill(); }
   g.fillStyle = C['--obs']; g.beginPath(); g.roundRect(-0.13 * s, -0.1 * s, 0.26 * s, 0.2 * s, 0.03 * s); g.fill();
   g.fillStyle = C['--pan']; g.beginPath(); g.roundRect(-0.118 * s, -0.087 * s, 0.236 * s, 0.174 * s, 0.022 * s); g.fill();
-  g.fillStyle = '#2a6fb0'; for (const a of SA) { g.save(); g.rotate(-a * Math.PI / 180); g.fillRect(0.097 * s, -0.022 * s, 0.018 * s, 0.044 * s); g.restore(); }
+  g.fillStyle = '#2a6fb0'; for (const a of (ra == null ? SA : [-90, 90, 180])) { g.save(); g.rotate(-a * Math.PI / 180); g.fillRect(0.097 * s, -0.022 * s, 0.018 * s, 0.044 * s); g.restore(); }
+  if (ra != null) {                                                       // SG90 радар: диск және бұрылатын датчик
+    g.save(); g.translate(0.09 * s, 0); g.fillStyle = C['--ink']; g.beginPath(); g.arc(0, 0, 0.026 * s, 0, 7); g.fill();
+    g.rotate(-ra * Math.PI / 180); g.fillStyle = '#2a6fb0'; g.fillRect(0.012 * s, -0.024 * s, 0.02 * s, 0.048 * s); g.restore();
+  }
   g.fillStyle = led; g.strokeStyle = '#fff'; g.lineWidth = 1.5; g.beginPath(); g.arc(-0.02 * s, 0.03 * s, Math.max(4, 0.026 * s), 0, 7); g.fill(); g.stroke();
   g.strokeStyle = C['--ink']; g.lineWidth = 2; g.beginPath(); g.moveTo(-0.05 * s, -0.035 * s); g.lineTo(0.06 * s, -0.035 * s); g.stroke();
   g.fillStyle = C['--ink']; g.beginPath(); g.moveTo(0.08 * s, -0.035 * s); g.lineTo(0.055 * s, -0.05 * s); g.lineTo(0.055 * s, -0.02 * s); g.closePath(); g.fill();

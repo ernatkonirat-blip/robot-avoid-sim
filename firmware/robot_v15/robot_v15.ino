@@ -1,6 +1,6 @@
 /*
   СӨЖ №3, 15-нұсқа — толық робот: APF, VFH, Bug2 автоматты режимде
-  ESP32 + L298N + 4 DC мотор (4WD) + MPU-6050 + 2 × LM393 + 5 × HC-SR04 + RGB LED
+  ESP32 + L298N + 4 DC мотор (4WD) + MPU-6050 + 2 × LM393 + 4 × HC-SR04 (біреуі SG90 радарда) + RGB LED + зуммер
   Ернат Маратұлы, РиРС 23-11
 
   Басқару жолдары (бәрі бір JSON командаларын қолданады):
@@ -20,7 +20,10 @@
   Пиндер:
     L298N  сол ENA 25, IN1 26, IN2 27 | оң ENB 32, IN3 33, IN4 4
     LM393  сол DO 14, оң DO 5           | MPU-6050 SDA 21, SCL 22
-    HC-SR04 (−90°, −45°, 0°, +45°, +90°) TRIG 16, 17, 18, 19, 23 | ECHO 34, 35, 36, 39, 13 (1 кОм + 2 кОм бөлгіш)
+    HC-SR04 (ECHO-ға 1 кОм + 2 кОм бөлгіш):
+       оң бүйір (−90°)  TRIG 16, ECHO 34      сол бүйір (+90°) TRIG 23, ECHO 13
+       артқы (180°)     TRIG 18, ECHO 36      алдыңғы радар    TRIG 18 (артқымен ортақ), ECHO 35
+    SG90 серво (радар) сигнал 17, қорек LM2596 5 В | Зуммер 19 (транзистор не 100 Ом арқылы)
     RGB LED (ортақ катод, 220 Ом) R 15, G 2, B 12
 */
 #define USE_WIFI 0          // 1 — Wi-Fi режимін де қосу (үлкен жад бөлімі керек, жоғарыны қара)
@@ -49,10 +52,15 @@ const bool  LED_COMMON_ANODE = false;          // ортақ анодты RGB LE
 const int ENA = 25, IN1 = 26, IN2 = 27, ENB = 32, IN3 = 33, IN4 = 4;
 const int ENC_L = 14, ENC_R = 5, SDA_PIN = 21, SCL_PIN = 22;
 const int LED_R = 15, LED_G = 2, LED_B = 12;
-const int NS = 5;
-const int TRIG[NS] = {16, 17, 18, 19, 23};
-const int ECHO[NS] = {34, 35, 36, 39, 13};
-const float SONAR_ANG[NS] = {-90, -45, 0, 45, 90};
+const int NS = 5;                                   // алгоритмдер көретін 5 «виртуал» датчик
+const float SONAR_ANG[NS] = {-90, -45, 0, 45, 90};  // −45, 0, +45 — радар секторларынан құралады
+// Физикалық датчиктер: 0 оң бүйір, 1 сол бүйір, 2 артқы, 3 радар
+const int NP = 4;
+const int P_TRIG[NP] = {16, 23, 18, 18};
+const int P_ECHO[NP] = {34, 13, 36, 35};
+const int SERVO_PIN = 17, BUZ_PIN = 19;
+const int NRB = 9;                                  // радар бағыттары: −60…+60°, қадам 15°
+const float RAD_ANG[NRB] = {-60, -45, -30, -15, 0, 15, 30, 45, 60};
 
 // ================== Робот геометриясы ==================
 const float ROBOT_R = 0.17;      // қоршаушы радиус, м
@@ -74,14 +82,20 @@ struct Par {
   float tau = 3.0, win = 1.4; int smax = 16; float safety = 0.08; // VFH
   float dw = 0.25, dhit = 0.40;                                  // Bug2
 };
-Cfg cfg; Par par;
+struct Cfg2 {                    // жаңа баптаулар бөлек сақталады — ескі cfg өшпесін
+  int srvC = 0;                  // серво центрін түзету, °
+  uint8_t srvRev = 0;            // серво кері орнатылса — 1
+  uint8_t radar = 1;             // 0 — радар тұрақты алға қарайды
+  uint8_t buz = 1;               // 0 — зуммер өшік
+};
+Cfg cfg; Par par; Cfg2 cfg2;
 Preferences prefs;
 String staSsid = "", staPass = "";
 String robotId;
 
 void saveAll() {
   prefs.begin("v15", false);
-  prefs.putBytes("cfg", &cfg, sizeof cfg); prefs.putBytes("par", &par, sizeof par);
+  prefs.putBytes("cfg", &cfg, sizeof cfg); prefs.putBytes("par", &par, sizeof par); prefs.putBytes("cfg2", &cfg2, sizeof cfg2);
   prefs.putString("ss", staSsid); prefs.putString("sp", staPass);
   prefs.end();
 }
@@ -89,6 +103,7 @@ void loadAll() {
   prefs.begin("v15", true);
   if (prefs.getBytesLength("cfg") == sizeof cfg) prefs.getBytes("cfg", &cfg, sizeof cfg);
   if (prefs.getBytesLength("par") == sizeof par) prefs.getBytes("par", &par, sizeof par);
+  if (prefs.getBytesLength("cfg2") == sizeof cfg2) prefs.getBytes("cfg2", &cfg2, sizeof cfg2);
   staSsid = prefs.getString("ss", ""); staPass = prefs.getString("sp", "");
   prefs.end();
 }
@@ -211,52 +226,148 @@ inline void markSeen(int k) { seenB[k >> 3] |= (1 << (k & 7)); }
 inline bool isSeen(int k) { return seenB[k >> 3] & (1 << (k & 7)); }
 int seenCount = 0;
 int cellIdx(float x, float y) { int cx = (int)floor((x + GO) / GS), cy = (int)floor((y + GO) / GS); return (cx < 0 || cy < 0 || cx >= GN || cy >= GN) ? -1 : cy * GN + cx; }
-void himmUpdate(int i, float d, bool hit) {   // d < 0: шағылу жоқ; hit = false: сенімсіз өлшеу — тек бос жолды тазалау
-  float a = theta() + SONAR_ANG[i] * DEG_TO_RAD, sx = px + SONAR_OFF * cos(a), sy = py + SONAR_OFF * sin(a);
+void himmUpdate(float angDeg, float d, bool hit) {   // d < 0: шағылу жоқ; hit = false: сенімсіз өлшеу — тек бос жолды тазалау
+  float a = theta() + angDeg * DEG_TO_RAD, sx = px + SONAR_OFF * cos(a), sy = py + SONAR_OFF * sin(a);
   float dd = d < 0 ? SONAR_MAX : (hit ? d : max(0.0f, d - 0.15f)), lim = min(dd, 2.5f);
   for (float t = 0.05; t < lim - 0.06; t += GS * 0.9) { int k = cellIdx(sx + t * cos(a), sy + t * sin(a)); if (k >= 0) { if (!isSeen(k)) { markSeen(k); seenCount++; } if (grid[k] > 0) grid[k]--; } }
   if (hit && d > 0 && d < 2.5) { int k = cellIdx(sx + d * cos(a), sy + d * sin(a)); if (k >= 0) { if (!isSeen(k)) { markSeen(k); seenCount++; } grid[k] = min(15, grid[k] + 3); } }
 }
 
-// ================== 5 × HC-SR04 ==================
-const uint32_t SONAR_TIMEOUT_US = 25000, SONAR_GAP_MS = 12;
-volatile uint32_t echoRise = 0, echoFall = 0; volatile bool echoDone = false; volatile int sonarCur = 0;
-float sonarD[NS]; uint32_t sonarT[NS]; uint32_t sonarTrigUs = 0, sonarNextMs = 0; bool sonarWaiting = false;
-void IRAM_ATTR echoIsr() {
-  uint32_t t = micros();
-  if (digitalRead(ECHO[sonarCur])) echoRise = t; else if (echoRise && !echoDone) { echoFall = t; echoDone = true; }
+// ================== 4 × HC-SR04 + SG90 радар ==================
+// Кезек: [артқы+радар] → оң → [артқы+радар] → сол. Артқы мен радар қарама-қарсы қарайды, сондықтан TRIG ортақ.
+const uint32_t SONAR_TIMEOUT_US = 25000, SONAR_GAP_MS = 10, SERVO_SETTLE_MS = 45;
+volatile uint32_t eRise[NP], eFall[NP]; volatile bool eDone[NP];
+float sonarD[NS]; uint32_t sonarT[NS];                 // виртуал датчиктер (алгоритмдер үшін)
+float physD[NP]; uint32_t physT[NP];                   // физикалық өлшеулер
+float radD[NRB]; uint32_t radMs[NRB];                  // радар секторлары
+int radIdx = 4, radDir = 1; uint32_t servoMovedMs = 0;
+float rearD = -1;
+uint32_t sonarTrigUs = 0, sonarNextMs = 0; bool sonarWaiting = false; int slot = 0;
+const int SLOTS[4] = {2, 0, 2, 1};                     // 2 — артқы+радар тобы, 0 — оң, 1 — сол
+void IRAM_ATTR echoIsr(void* arg) {
+  int k = (int)(intptr_t)arg; uint32_t t = micros();
+  if (digitalRead(P_ECHO[k])) eRise[k] = t; else if (eRise[k] && !eDone[k]) { eFall[k] = t; eDone[k] = true; }
 }
-void sonarFire(int i) {
-  for (int k = 0; k < NS; k++) detachInterrupt(digitalPinToInterrupt(ECHO[k]));
-  sonarCur = i; echoRise = 0; echoFall = 0; echoDone = false;
-  attachInterrupt(digitalPinToInterrupt(ECHO[i]), echoIsr, CHANGE);
-  digitalWrite(TRIG[i], LOW); delayMicroseconds(2); digitalWrite(TRIG[i], HIGH); delayMicroseconds(10); digitalWrite(TRIG[i], LOW);
+// ---- SG90 серво: 50 Гц, 0,5–2,5 мс ----
+void servoInit() {
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcAttach(SERVO_PIN, 50, 16);
+#else
+  ledcSetup(3, 50, 16); ledcAttachPin(SERVO_PIN, 3);
+#endif
+}
+void servoDeg(float a) {                               // a: робот жүйесінде, + солға
+  float d = 90 + (cfg2.srvRev ? -a : a) + cfg2.srvC; d = constrain(d, 0, 180);
+  uint32_t duty = (uint32_t)((500 + d / 180.0 * 2000) / 20000.0 * 65535);
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcWrite(SERVO_PIN, duty);
+#else
+  ledcWrite(3, duty);
+#endif
+  servoMovedMs = millis();
+}
+float radarAng() { return cfg2.radar ? RAD_ANG[radIdx] : 0; }
+void sonarInit() {
+  for (int k = 0; k < NP; k++) {
+    pinMode(P_TRIG[k], OUTPUT); digitalWrite(P_TRIG[k], LOW); pinMode(P_ECHO[k], INPUT); physD[k] = -1; physT[k] = 0;
+    attachInterruptArg(digitalPinToInterrupt(P_ECHO[k]), echoIsr, (void*)(intptr_t)k, CHANGE);
+  }
+  for (int i = 0; i < NS; i++) { sonarD[i] = -1; sonarT[i] = 0; }
+  for (int b = 0; b < NRB; b++) { radD[b] = -1; radMs[b] = 0; }
+  servoInit(); radIdx = 4; servoDeg(0);
+}
+int groupOf(int g, int* ks) { if (g == 2) { ks[0] = 2; ks[1] = 3; return 2; } ks[0] = g; return 1; }
+void sonarFire(int g) {
+  int ks[2], n = groupOf(g, ks);
+  for (int j = 0; j < n; j++) { int k = ks[j]; eRise[k] = 0; eFall[k] = 0; eDone[k] = false; }
+  int tp = P_TRIG[ks[0]];
+  digitalWrite(tp, LOW); delayMicroseconds(2); digitalWrite(tp, HIGH); delayMicroseconds(10); digitalWrite(tp, LOW);
   sonarTrigUs = micros(); sonarWaiting = true;
 }
-void sonarInit() { for (int i = 0; i < NS; i++) { pinMode(TRIG[i], OUTPUT); digitalWrite(TRIG[i], LOW); pinMode(ECHO[i], INPUT); sonarD[i] = -1; sonarT[i] = 0; } }
-void sonarStep() {
-  if (sonarWaiting) {
-    int i = sonarCur;
-    if (echoDone || micros() - sonarTrigUs > SONAR_TIMEOUT_US + 2000) {
-      uint32_t te = echoDone ? echoFall - echoRise : 0;
-      if (echoDone && te > 100 && te < SONAR_TIMEOUT_US) { sonarT[i] = te; sonarD[i] = te * 343.0e-6 / 2.0; } else { sonarT[i] = 0; sonarD[i] = -1; }
-      // Шуды сүзу: тез бұрылғанда картаға жазбау; кедергіні екі рет қатар бірдей өлшенсе ғана белгілеу
-      static float prevD[NS] = {-1, -1, -1, -1, -1};
-      if (fabs(gz) < 60) {
-        float d = sonarD[i]; bool ok = d > 0 && prevD[i] > 0 && fabs(d - prevD[i]) < 0.10;
-        himmUpdate(i, d, ok);
-      }
-      prevD[i] = sonarD[i];
-      sonarWaiting = false; sonarNextMs = millis() + SONAR_GAP_MS; sonarCur = (i + 1) % NS;
-    }
-  } else if ((int32_t)(millis() - sonarNextMs) >= 0) sonarFire(sonarCur);
+float zoneMin(float a0, float a1, uint32_t& te) {     // радар секторларының ең жақыны (соңғы 1,5 с)
+  float m = -1; te = 0;
+  for (int b = 0; b < NRB; b++) if (RAD_ANG[b] >= a0 && RAD_ANG[b] <= a1 && radD[b] > 0 && millis() - radMs[b] < 1500 && (m < 0 || radD[b] < m)) { m = radD[b]; te = (uint32_t)(m * 2 / 343.0e-6); }
+  return m;
 }
+void updateVirtual() {
+  sonarD[0] = physD[0]; sonarT[0] = physT[0];
+  sonarD[4] = physD[1]; sonarT[4] = physT[1];
+  if (cfg2.radar) {
+    sonarD[1] = zoneMin(-60, -30, sonarT[1]);
+    sonarD[2] = zoneMin(-15, 15, sonarT[2]);
+    sonarD[3] = zoneMin(30, 60, sonarT[3]);
+  } else { sonarD[1] = sonarD[3] = -1; sonarT[1] = sonarT[3] = 0; sonarD[2] = physD[3]; sonarT[2] = physT[3]; }
+  rearD = physD[2];
+}
+static float prevP[NP] = {-1, -1, -1, -1}, prevRad[NRB] = {-1, -1, -1, -1, -1, -1, -1, -1, -1};
+void sonarStep() {
+  int g = SLOTS[slot];
+  if (sonarWaiting) {
+    int ks[2], n = groupOf(g, ks); bool all = true;
+    for (int j = 0; j < n; j++) all &= eDone[ks[j]];
+    if (all || micros() - sonarTrigUs > SONAR_TIMEOUT_US + 2000) {
+      bool calm = fabs(gz) < 60;                     // тез бұрылғанда картаға жазбау
+      for (int j = 0; j < n; j++) {
+        int k = ks[j]; uint32_t te = eDone[k] ? eFall[k] - eRise[k] : 0;
+        float d = (eDone[k] && te > 100 && te < SONAR_TIMEOUT_US) ? te * 343.0e-6 / 2.0 : -1;
+        physD[k] = d; physT[k] = d > 0 ? te : 0;
+        if (k == 3) {                                  // радар
+          float a = radarAng();
+          if (cfg2.radar) { radD[radIdx] = d; radMs[radIdx] = millis(); }
+          float pv = cfg2.radar ? prevRad[radIdx] : prevP[3];
+          bool ok = d > 0 && pv > 0 && fabs(d - pv) < 0.15;   // бір бағытта екі рет қатар бірдей болса ғана кедергі
+          if (calm) himmUpdate(a, d, ok);
+          if (cfg2.radar) prevRad[radIdx] = d; else prevP[3] = d;
+        } else {
+          float a = k == 0 ? -90 : k == 1 ? 90 : 180;
+          bool ok = d > 0 && prevP[k] > 0 && fabs(d - prevP[k]) < 0.10;
+          if (calm) himmUpdate(a, d, ok);
+          prevP[k] = d;
+        }
+      }
+      if (g == 2 && cfg2.radar) {                      // келесі радар бағытына бұру
+        radIdx += radDir; if (radIdx >= NRB - 1 || radIdx <= 0) radDir = -radDir;
+        servoDeg(RAD_ANG[radIdx]);
+      }
+      updateVirtual();
+      sonarWaiting = false; sonarNextMs = millis() + SONAR_GAP_MS; slot = (slot + 1) % 4;
+    }
+  } else if ((int32_t)(millis() - sonarNextMs) >= 0) {
+    if (g == 2 && millis() - servoMovedMs < SERVO_SETTLE_MS) return;   // серво әлі бұрылып жатыр
+    sonarFire(g);
+  }
+}
+void radarSet(bool on) { cfg2.radar = on; if (!on) { radIdx = 4; servoDeg(0); } }
+
+// ================== Зуммер: кедергіге жақындаған сайын жиі шиқылдайды ==================
+void buzInit() {
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcAttach(BUZ_PIN, 2700, 8);
+#else
+  ledcSetup(2, 2700, 8); ledcAttachPin(BUZ_PIN, 2);
+#endif
+}
+bool buzOnNow = false;
+void buzOut(bool on) {
+  if (on == buzOnNow) return; buzOnNow = on;
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcWrite(BUZ_PIN, on ? 128 : 0);
+#else
+  ledcWrite(2, on ? 128 : 0);
+#endif
+}
+uint32_t buzBeepUntil = 0, buzNextMs = 0; int buzQueue = 0;
+void beep(int n) { buzQueue = n; buzNextMs = 0; }       // оқиғаға қысқа дыбыс (n рет)
 float rd(int i) { return sonarD[i] < 0 ? SONAR_MAX : sonarD[i]; }
 float frontMin() { return min(rd(2), min(rd(1), rd(3)) * 0.8f); }
 
 // ================== Оқиғалар ==================
 uint16_t evN = 0; String evK = ""; float evA = 0, evB = 0;
-void event(const char* k, float a = 0, float b = 0) { evN++; evK = k; evA = a; evB = b; Serial.printf("[оқиға] %s %.2f %.2f\n", k, a, b); }
+void event(const char* k, float a = 0, float b = 0) {
+  evN++; evK = k; evA = a; evB = b; Serial.printf("[оқиға] %s %.2f %.2f\n", k, a, b);
+  if (!strcmp(k, "done") || !strcmp(k, "map_done")) beep(2);
+  else if (!strcmp(k, "stuck") || !strcmp(k, "nopath") || !strcmp(k, "timeout")) beep(3);
+}
 
 // ================== Режимдер ==================
 enum Mode { MANUAL, AUTO, DIST, TURN, EXPLORE, PROBE };
@@ -436,7 +547,8 @@ void ctrlBug(float gx, float gy, float &v, float &w) {
 int avoidSide = 0; uint32_t avoidUntil = 0, backUntil = 0;
 void safetyLayer(float &v, float &w) {
   float f = rd(2), fl = rd(3), fr = rd(1), l = rd(4), r = rd(0);
-  if (millis() < backUntil) { v = -0.08; w = avoidSide * 0.6; return; }     // кері шегіну
+  bool rearBlocked = rearD > 0 && rearD < 0.15;                              // артта да кедергі — шегінбей, орнында бұрылу
+  if (millis() < backUntil) { if (rearBlocked) { v = 0; w = avoidSide * 1.2; } else { v = -0.08; w = avoidSide * 0.6; } return; }     // кері шегіну
   if (f < 0.13 || fl < 0.10 || fr < 0.10) { backUntil = millis() + 500; if (!avoidSide) avoidSide = (fl + l > fr + r) ? 1 : -1; v = -0.08; w = 0; static uint32_t aMs = 0; if (millis() - aMs > 1500) { aMs = millis(); event("avoid", f); } return; }
   bool block = f < 0.30 || fl < 0.22 || fr < 0.22;
   if (block) {
@@ -520,10 +632,29 @@ uint32_t obsMs = 0; int obsLastS = -1;
 void obstacleWatch() {
   int bi = -1; float bd = 9;
   for (int i = 0; i < NS; i++) if (sonarD[i] > 0 && sonarD[i] < bd) { bd = sonarD[i]; bi = i; }
+  if (rearD > 0 && rearD < bd) { bd = rearD; bi = 5; }                          // 5 — артқы датчик
   if (bi >= 0 && bd < 0.5 && (millis() - obsMs > 3000 || (bi != obsLastS && millis() - obsMs > 1000))) { obsMs = millis(); obsLastS = bi; event("obs", bi, bd); }
 }
 
 // ---------- Бағыттарды тексеру шебері: f — алға, l — солға бұрылу, g — гироскоп таңбасын автоматты түзету ----------
+// ---------- Зуммер ----------
+void buzStep() {
+  uint32_t now = millis();
+  if (buzQueue > 0) {                                                  // оқиға дыбысы: қысқа «пип» × n
+    if (now >= buzNextMs) { if (buzOnNow) { buzOut(false); buzQueue--; } else buzOut(true); buzNextMs = now + 90; }
+    return;
+  }
+  if (!cfg2.buz || !(cmdL || cmdR)) { buzOut(false); return; }        // тек қозғалыс кезінде
+  float d = min(rd(2), min(rd(1), rd(3)));
+  d = min(d, min(rd(0), rd(4)) + 0.05f);
+  if (cmdL < 0 && cmdR < 0 && rearD > 0) d = min(d, rearD);            // артқа жүргенде — артқы датчик
+  if (d < 0.12) { buzOut(true); return; }                              // өте жақын: үздіксіз
+  if (d > 0.40) { buzOut(false); return; }
+  uint32_t period = 70 + (uint32_t)((d - 0.12) / 0.28 * 530);          // жақындаған сайын жиі
+  if (buzOnNow) { if (now >= buzBeepUntil) buzOut(false); }
+  else if (now >= buzNextMs) { buzOut(true); buzBeepUntil = now + 50; buzNextMs = now + period; }
+}
+
 void startProbe(char k) { probeK = k; probeT0 = millis(); readTicks(probeL0, probeR0); probeY0 = yawDeg; mode = PROBE; }
 void probeStep() {
   uint32_t dt = millis() - probeT0;
@@ -612,6 +743,8 @@ void handleCmd(const char* j) {
     if (!strcmp(a, "swapLR")) cfg.swapLR = b; else if (!strcmp(a, "invL")) cfg.invL = b; else if (!strcmp(a, "invR")) cfg.invR = b;
     else if (!strcmp(a, "gyroRev")) cfg.gyroRev = b; else if (!strcmp(a, "guard")) cfg.guard = b;
     else if (!strcmp(a, "wheelR")) cfg.wheelR = v; else if (!strcmp(a, "slots")) cfg.slots = max(1, (int)v);
+    else if (!strcmp(a, "srvC")) { cfg2.srvC = constrain((int)v, -40, 40); if (!cfg2.radar) servoDeg(0); }
+    else if (!strcmp(a, "srvRev")) cfg2.srvRev = b; else if (!strcmp(a, "radar")) radarSet(b); else if (!strcmp(a, "buz")) { cfg2.buz = b; if (b) beep(1); }
     else if (!strcmp(a, "pwmMin")) cfg.pwmMin = constrain((int)v, 0, 90); else if (!strcmp(a, "vReal")) cfg.vReal = max(0.05f, v);
     else if (!strcmp(a, "link")) { if (!USE_WIFI) { event("nowifi"); return; } cfg.link = b; stopAll(); saveAll(); event("relink"); linkRestartMs = millis() + 800; return; }
     stopAll(); saveAll(); event("saved");
@@ -641,18 +774,20 @@ int buildTel(char* b, int n, bool full) {
     "\"wp\":%d,\"nwp\":%d,\"gx\":%.2f,\"gy\":%.2f,\"s\":[%.3f,%.3f,%.3f,%.3f,%.3f],\"te\":[%lu,%lu,%lu,%lu,%lu],"
     "\"tl\":%ld,\"tr\":%ld,\"dl\":%.3f,\"dr\":%.3f,\"vl\":%.2f,\"vr\":%.2f,\"gz\":%.1f,\"ax\":%.2f,\"ay\":%.2f,\"az\":%.2f,\"tc\":%.0f,"
     "\"cl\":%d,\"cr\":%d,\"led\":\"%c\",\"f\":[%.2f,%.2f],\"ks\":%d,\"kt\":%d,\"bh\":%d,\"bl\":%d,"
-    "\"ev\":{\"n\":%u,\"k\":\"%s\",\"a\":%.2f,\"b\":%.2f},\"area\":%.2f,\"et\":%d,\"tst\":[%u,%.0f,%.3f,%.3f,%.1f],\"spd\":%d,\"imu\":%d,\"link\":\"%s\"",
+    "\"ev\":{\"n\":%u,\"k\":\"%s\",\"a\":%.2f,\"b\":%.2f},\"area\":%.2f,\"et\":%d,\"tst\":[%u,%.0f,%.3f,%.3f,%.1f],\"spd\":%d,\"imu\":%d,\"link\":\"%s\","
+    "\"rr\":%.3f,\"ra\":%.0f,\"rb\":[%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f]",
     robotId.c_str(), (unsigned long)millis(), md, al, algo == BUG && mode == AUTO ? bugSt : "", px, py, yawDeg, vLin, wAng,
     iwp, nwp, gx, gy, sonarD[0], sonarD[1], sonarD[2], sonarD[3], sonarD[4],
     (unsigned long)sonarT[0], (unsigned long)sonarT[1], (unsigned long)sonarT[2], (unsigned long)sonarT[3], (unsigned long)sonarT[4],
     l, r, l * mPerTick(), r * mPerTick(), vL, vR, gz, ax, ay, az, tempC,
     cmdL, cmdR, ledCode, Fx, Fy, algo == VFH && mode == AUTO ? ksOut : -1, algo == VFH && mode == AUTO ? ktOut : -1, bug.hits, bug.leaves,
-    evN, evK.c_str(), evA, evB, seenCount * GS * GS, mode == EXPLORE ? (int)((exploreEnd - millis()) / 1000) : -1, tstN, tst[0], tst[1], tst[2], tst[3], speedPct, imuOk, cfg.link ? "wifi" : "ble");
+    evN, evK.c_str(), evA, evB, seenCount * GS * GS, mode == EXPLORE ? (int)((exploreEnd - millis()) / 1000) : -1, tstN, tst[0], tst[1], tst[2], tst[3], speedPct, imuOk, cfg.link ? "wifi" : "ble",
+    rearD, radarAng(), radD[0], radD[1], radD[2], radD[3], radD[4], radD[5], radD[6], radD[7], radD[8]);
   if (full && k < n)
     k += snprintf(b + k, n - k,
-      ",\"cfg\":{\"swapLR\":%d,\"invL\":%d,\"invR\":%d,\"gyroRev\":%d,\"guard\":%d,\"wheelR\":%.4f,\"slots\":%d,\"pwmMin\":%d,\"vReal\":%.2f,\"link\":%d},"
+      ",\"cfg\":{\"swapLR\":%d,\"invL\":%d,\"invR\":%d,\"gyroRev\":%d,\"guard\":%d,\"wheelR\":%.4f,\"slots\":%d,\"pwmMin\":%d,\"vReal\":%.2f,\"link\":%d,\"srvC\":%d,\"srvRev\":%d,\"radar\":%d,\"buz\":%d},"
       "\"par\":{\"vmax\":%.2f,\"katt\":%.2f,\"krep\":%.2f,\"d0\":%.2f,\"escape\":%d,\"tau\":%.1f,\"win\":%.1f,\"smax\":%d,\"safety\":%.2f,\"dw\":%.2f,\"dhit\":%.2f}",
-      cfg.swapLR, cfg.invL, cfg.invR, cfg.gyroRev, cfg.guard, cfg.wheelR, cfg.slots, cfg.pwmMin, cfg.vReal, cfg.link,
+      cfg.swapLR, cfg.invL, cfg.invR, cfg.gyroRev, cfg.guard, cfg.wheelR, cfg.slots, cfg.pwmMin, cfg.vReal, cfg.link, cfg2.srvC, cfg2.srvRev, cfg2.radar, cfg2.buz,
       par.vmax, par.katt, par.krep, par.d0, par.escape, par.tau, par.win, par.smax, par.safety, par.dw, par.dhit);
 #if USE_WIFI
   if (cfg.link && k < n)
@@ -764,7 +899,7 @@ void serialStep() {
   }
 }
 
-char telBuf[1500];
+char telBuf[1800];
 #if USE_WIFI
 // ================== Жергілікті веб-бет ==================
 WebServer server(80);
@@ -894,7 +1029,7 @@ void setup() {
   pinMode(ENC_L, INPUT_PULLUP); pinMode(ENC_R, INPUT_PULLUP);
   attachInterrupt(digitalPinToInterrupt(ENC_L), isrL, RISING);
   attachInterrupt(digitalPinToInterrupt(ENC_R), isrR, RISING);
-  sonarInit();
+  sonarInit(); buzInit();
   imuOk = mpuInit();
   if (imuOk) { Serial.println("MPU-6050: калибрлеу 2 с, қозғалтпа"); calibrateGyro(); } else Serial.println("ҚАТЕ: MPU-6050 табылмады");
 #if USE_WIFI
@@ -905,7 +1040,7 @@ void setup() {
 #else
   cfg.link = 0; bleInit();                                                 // тек Bluetooth
 #endif
-  ledSet('o'); lastSpd = millis();
+  ledSet('o'); lastSpd = millis(); beep(1);
 }
 
 void loop() {
@@ -929,10 +1064,12 @@ void loop() {
     else {
       if ((cmdL || cmdR) && millis() - lastCmdMs > LINK_TIMEOUT) stopAll();
       if (cfg.guard && cmdL > 0 && cmdR > 0 && frontMin() < 0.20) { stopAll(); if (millis() - guardMs > 1000) event("guard"); guardMs = millis(); }
+      if (cfg.guard && cmdL < 0 && cmdR < 0 && rearD > 0 && rearD < 0.15) { stopAll(); if (millis() - guardMs > 1000) event("guard", 1); guardMs = millis(); }
     }
   }
   if (evK == "done") { if (doneMs == 0) doneMs = millis(); } else doneMs = 0;
   ledStep();
+  buzStep();
   static uint8_t telCnt = 0;
   uint32_t telPeriod = (!cfg.link && bleConn && bleChunk() < 100) ? 500 : 200;   // кіші MTU болса 2 Гц
   if (millis() - telMs >= telPeriod) {                                     // телеметрия 5 Гц
