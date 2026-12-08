@@ -478,7 +478,7 @@ function drawAlgo() {
   g.clearRect(0, 0, w, h); g.font = '600 13px Archivo, system-ui, sans-serif'; g.textBaseline = 'middle';
   $('aTitle').innerHTML = t('a_' + a);
   if (a === 'apf') {
-    const cx = w * 0.3, cy = h / 2, R = Math.min(cx, cy) - 12;
+    const cx = w * 0.3, cy = h / 2, R = Math.max(4, Math.min(cx, cy) - 12);
     g.strokeStyle = col['--line']; g.lineWidth = 1; for (const k of [0.5, 1]) { g.beginPath(); g.arc(cx, cy, R * k, 0, 7); g.stroke(); }
     g.beginPath(); g.moveTo(cx - R, cy); g.lineTo(cx + R, cy); g.moveTo(cx, cy - R); g.lineTo(cx, cy + R); g.stroke();
     if (V.F) {
