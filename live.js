@@ -250,6 +250,7 @@ function onTel(d) {
     const st = Math.hypot(d.x - M.px, d.y - M.py); if (st < 0.5) M.L += st; M.px = d.x; M.py = d.y;
     const dz = d.zd != null ? d.zd : Math.min(...d.s.filter(v => v > 0)) - 0.06; if (isFinite(dz)) M.dmin = Math.min(M.dmin, Math.max(0, dz));
     if (d.zn === 1 && M.zPrev !== 1) M.nz++; M.zPrev = d.zn;
+    if (d.tp != null && (d.mode === 'AUTO' || d.mode === 'MAP')) { M.tpS = (M.tpS || 0) + d.tp; M.tpN = (M.tpN || 0) + 1; M.mem = d.mem; }
   }
   if (d.ev && d.ev.n !== S.evN) { if (S.evN >= 0 && d.ev.n > 0) { addLog(d.ev.k, d.ev.a, d.ev.b); onEvent(d.ev.k, d.ev.a, d.ev.b, d); } S.evN = d.ev.n; }
   if (d.tst && d.tst[0] !== S.tstN) { S.tstN = d.tst[0]; showTst(); }
@@ -328,7 +329,8 @@ function saveRun(res) {
     const M = m.m, d = S.tel, g = m.wps.length ? m.wps[m.wps.length - 1] : null;
     let Ld = 0, px = M.sx, py = M.sy; for (const [x, y] of m.wps) { Ld += Math.hypot(x - px, y - py); px = x; py = y; }
     run.met = { T: (Date.now() - m.t0) / 1000, L: M.L, dmin: isFinite(M.dmin) ? M.dmin : null, nz: M.nz,
-      eg: g && d ? Math.hypot(g[0] - d.x, g[1] - d.y) : null, eta: g && M.L > 0.05 ? Math.min(100, Ld / M.L * 100) : null };
+      eg: g && d ? Math.hypot(g[0] - d.x, g[1] - d.y) : null, eta: g && M.L > 0.05 ? Math.min(100, Ld / M.L * 100) : null,
+      tp: M.tpN ? M.tpS / M.tpN : null, mem: M.mem != null ? M.mem / 1024 : null };
   }
   RUNS.unshift(run); if (RUNS.length > 30) RUNS.length = 30;
   while (!storeRuns(RUNS) && RUNS.length > 1) RUNS.pop();
@@ -344,7 +346,7 @@ function drawStats() {
   T.tBodies[0].innerHTML = ['apf', 'vfh', 'bug'].map(al => {
     const a = goal.filter(r => r.algo === al); if (!a.length) return '';
     const ok = a.filter(r => r.res === 'done'), dm = a.map(r => r.met.dmin).filter(x => x != null);
-    return `<tr><td style="text-align:left">${al === 'bug' ? 'Bug2' : al.toUpperCase()}</td><td>${a.length}</td><td>${fmt(ok.length / a.length * 100, 0)} %</td>${mc(avg(ok, 'T'), 1)}${mc(avg(ok, 'L'), 2)}${mc(dm.length ? Math.min(...dm) : null, 2)}${mc(avg(a, 'nz'), 1)}${mc(avg(ok, 'eg'), 2)}${mc(avg(ok, 'eta'), 0)}</tr>`;
+    return `<tr><td style="text-align:left">${al === 'bug' ? 'Bug2' : al.toUpperCase()}</td><td>${a.length}</td><td>${fmt(ok.length / a.length * 100, 0)} %</td>${mc(avg(ok, 'T'), 1)}${mc(avg(ok, 'L'), 2)}${mc(dm.length ? Math.min(...dm) : null, 2)}${mc(avg(a, 'nz'), 1)}${mc(avg(ok, 'eg'), 2)}${mc(avg(ok, 'eta'), 0)}${mc(avg(a, 'tp'), 2)}${mc(avg(a, 'tp') != null ? avg(a, 'tp') / 50 * 100 : null, 1)}${mc(avg(a, 'mem'), 1)}</tr>`;
   }).join('');
 }
 function drawRuns() {
@@ -398,6 +400,7 @@ function mon() {
   $('lvWp2').textContent = d.nwp ? `${Math.min(d.wp + 1, d.nwp)} / ${d.nwp}` : '–';
   $('lvDg').textContent = d.nwp && d.mode === 'AUTO' ? fmt(Math.hypot(d.gx - d.x, d.gy - d.y)) + ' м' : '–';
   $('lvEnc').textContent = d.tl + ' / ' + d.tr; $('lvMot').textContent = d.cl + ' / ' + d.cr;
+  $('lvRes').innerHTML = d.tp != null ? t('lv_res_line', { tp: fmt(d.tp, 2), cpu: fmt(d.cpu, 1), heap: Math.round(d.heap / 1024), mem: fmt(d.mem / 1024, 1) }) : '';
   if (hasRadar(d) !== !!S.sensRad) buildSens();
   const rows = d.s.map((v, i) => [i, v, d.te[i]]); if (hasRadar(d)) rows.push([5, d.rr, 0]);
   if ($('lsra')) $('lsra').textContent = d.cfg && d.cfg.radar === 0 ? D().lv_radar_off : t('lv_radar_ang', { a: (d.ra > 0 ? '+' : '') + d.ra });

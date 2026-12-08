@@ -439,14 +439,17 @@ void ctrlAPF(float gx, float gy, float &v, float &w) {
   float th = theta(), dx = gx - px, dy = gy - py, dg = hypot(dx, dy), sat = min(dg, 1.5f);
   FaX = par.katt * sat * dx / max(dg, 1e-3f); FaY = par.katt * sat * dy / max(dg, 1e-3f);
   FrX = FrY = 0;
+  // Ge & Cui (2000) түзетуі (GNRON): тебілу ρ̂_g^n көбейткішімен әлсірейді, екінші құраушы мақсатқа тартады; ρ̂_g = min(d_g / 1 м, 1), n = 2
+  const float RG = 1.0, NG = 2; float rg = min(dg / RG, 1.0f), fg = powf(rg, NG), fg2 = dg < RG ? NG / 2 * powf(rg, NG - 1) / RG : 0;
+  float gux = dx / max(dg, 1e-3f), guy = dy / max(dg, 1e-3f);
   float rad = par.d0 + ROBOT_R;
   int c0 = (int)floor((px - rad + GO) / GS), c1 = (int)floor((px + rad + GO) / GS), r0 = (int)floor((py - rad + GO) / GS), r1 = (int)floor((py + rad + GO) / GS);
   for (int cy = max(0, r0); cy <= min(GN - 1, r1); cy++) for (int cx = max(0, c0); cx <= min(GN - 1, c1); cx++) {
     int c = grid[cy * GN + cx]; if (c < 3) continue;
     float ox = (cx + 0.5) * GS - GO, oy = (cy + 0.5) * GS - GO, dc = hypot(px - ox, py - oy);
     float d = max(dc - ROBOT_R, 0.04f); if (d >= par.d0 || dc < 1e-3) continue;
-    float mag = par.krep * (c / 15.0) * (1 / d - 1 / par.d0) / (d * d) * GS;   // Хатиб
-    FrX += mag * (px - ox) / dc; FrY += mag * (py - oy) / dc;
+    float q = par.krep * (c / 15.0) * GS, mag = q * (1 / d - 1 / par.d0) / (d * d) * fg, mag2 = q * (1 / d - 1 / par.d0) * (1 / d - 1 / par.d0) * fg2;   // Хатиб + Ge & Cui
+    FrX += mag * (px - ox) / dc + mag2 * gux; FrY += mag * (py - oy) / dc + mag2 * guy;
   }
   float fx = FaX + FrX, fy = FaY + FrY;
   if (Fhas) { fx = 0.7 * Ffx + 0.3 * fx; fy = 0.7 * Ffy + 0.3 * fy; }
@@ -490,7 +493,21 @@ void ctrlVFH(float gx, float gy, float &v, float &w) {
   for (int k = 0; k < n; k++) { float s = 0; for (int i = -l; i <= l; i++) s += (l + 1 - abs(i)) * h[(k + i + n) % n]; hist[k] = s / (2 * l + 1); }
   auto sec = [&](float a) { int k = (int)lround(a / al); return ((k % n) + n) % n; };
   int kt = sec(atan2(gy - py, gx - px)), kh = sec(th);
-  bool fr[n]; int nfree = 0; for (int k = 0; k < n; k++) { fr[k] = hist[k] < par.tau; nfree += fr[k]; }
+  // VFH+ (Ulrich, Borenstein 1998): екі шекті бинарлық гистограмма (τ_low = 0,6·τ, τ_high = τ) және маскаланған гистограмма
+  static bool binPrev[n]; static bool binHas = false;
+  bool fr[n]; float tl = 0.6 * par.tau;
+  for (int k = 0; k < n; k++) { fr[k] = hist[k] > par.tau ? false : hist[k] < tl ? true : (binHas ? binPrev[k] : hist[k] < par.tau); binPrev[k] = fr[k]; }
+  binHas = true;
+  float rr = fabs(vLin) / 2.6, Rs = ROBOT_R + par.safety, ct = cos(th), stt = sin(th), eR = -PI, eL = PI;
+  float xr = rr * stt, yr = -rr * ct, xl = -rr * stt, yl = rr * ct;
+  for (int cy = max(0, r0); cy <= min(GN - 1, r1); cy++) for (int cx = max(0, c0); cx <= min(GN - 1, c1); cx++) {
+    if (grid[cy * GN + cx] < 3) continue;
+    float x = (cx + 0.5) * GS - GO - px, y = (cy + 0.5) * GS - GO - py; if (hypot(x, y) > ws) continue;
+    float e = wrapA(atan2(y, x) - th);
+    if (e < 0 && e > eR && hypot(xr - x, yr - y) < rr + Rs) eR = e;   // оң бұрылу шеңбері жабық
+    if (e > 0 && e < eL && hypot(xl - x, yl - y) < rr + Rs) eL = e;   // сол бұрылу шеңбері жабық
+  }
+  int nfree = 0; for (int k = 0; k < n; k++) { float e = wrapA(k * al - th); fr[k] = fr[k] && e >= eR && e <= eL; nfree += fr[k]; }
   int cand[60]; int nc = 0;
   if (nfree == n) cand[nc++] = kt;
   else if (nfree > 0) {
@@ -695,9 +712,12 @@ bool bypass(float gx, float gy, float &sx, float &sy) {
   float ang = ag + (o.side > 0 ? bhi : blo) + o.side * 0.08, dist = min(min(max(o.side > 0 ? brh : brl, 0.4f) + 0.1f, 1.6f), dg);
   sx = px + dist * cos(ang); sy = py + dist * sin(ang); bypId = o.id; return true;
 }
+float tpUs = 0;                                                   // алгоритмнің бір қадамының орташа уақыты, мкс (t_p, C_CPU)
 void ctrlStep(float gx, float gy, float &v, float &w) {           // таңдалған әдіс; VFH — кедергінің енін ескеретін аралық мақсатпен
+  uint32_t t0 = micros();
   if (algo == VFH) { subOk = bypass(gx, gy, subX, subY); if (subOk) { gx = subX; gy = subY; } } else { subOk = false; bypId = 0; }
   if (algo == APF) ctrlAPF(gx, gy, v, w); else if (algo == VFH) ctrlVFH(gx, gy, v, w); else ctrlBug(gx, gy, v, w);
+  tpUs = 0.9 * tpUs + 0.1 * (micros() - t0);
 }
 
 // ---------- Автоматты режим: 20 Гц ----------
@@ -925,6 +945,9 @@ int buildTel(char* b, int n, bool full) {
     cmdL, cmdR, ledCode, Fx, Fy, algo == VFH && mode == AUTO ? ksOut : -1, algo == VFH && mode == AUTO ? ktOut : -1, bug.hits, bug.leaves,
     evN, evK.c_str(), evA, evB, seenCount * GS * GS, mode == EXPLORE ? (int)((exploreEnd - millis()) / 1000) : -1, tstN, tst[0], tst[1], tst[2], tst[3], speedPct, imuOk, cfg.link ? "wifi" : "ble",
     rearD, radarAng(), radD[0], radD[1], radD[2], radD[3], radD[4], radD[5], radD[6], radD[7], radD[8]);
+  if (k < n)                                                                 // есептеу жүктемесі: t_p, C_CPU = t_p / 50 мс, бос жад, алгоритм жады (M)
+    k += snprintf(b + k, n - k, ",\"tp\":%.2f,\"cpu\":%.1f,\"heap\":%u,\"mem\":%u", tpUs / 1000.0, tpUs / 50000.0 * 100, (unsigned)ESP.getFreeHeap(),
+      (unsigned)(sizeof grid + sizeof seenB + sizeof objCells + sizeof objLab + sizeof objs + sizeof radPx * 2));
   if (k < n) {                                                               // қорғау аймағы, кедергілер (ең жақын 5), айналып өту
     k += snprintf(b + k, n - k, ",\"zn\":%d,\"zd\":%.2f,\"byp\":%d,\"sg\":[%.2f,%.2f],\"ob\":[", zoneNow, min(zoneDist, 9.0f), bypId, subOk ? subX : 0, subOk ? subY : 0);
     bool taken[MAXOBJ] = {false};

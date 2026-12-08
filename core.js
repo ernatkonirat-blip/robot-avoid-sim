@@ -254,6 +254,10 @@ const NAV = (() => {
       const Fa = { x: p.katt * sat * dx / (dg || 1), y: p.katt * sat * dy / (dg || 1) };
       // Тебілу күші: HIMM торындағы кедергі ұяшықтарынан (d0 радиусы ішінде), Хатиб формуласы
       const Fr = { x: 0, y: 0 }; const reps = [];
+      // Ge & Cui (2000) түзетуі (GNRON): тебілу ρ̂_g^n көбейткішімен әлсірейді, ал екінші құраушы роботты мақсатқа тартады.
+      // ρ̂_g = min(d_g / R_g, 1), R_g = 1 м: мақсаттан алыста тебілу өзгермейді, ал мақсатқа жақын кедергі оны «бітемейді».
+      const RG = 1.0, NG = 2, rg = Math.min(dg / RG, 1), fg = Math.pow(rg, NG), fg2 = dg < RG ? NG / 2 * Math.pow(rg, NG - 1) / RG : 0;
+      const gux = dx / (dg || 1), guy = dy / (dg || 1);
       const gs = this.gs, gw = this.gw, G = this.grid, rad = p.d0 + ROBOT.R;
       const cx0 = Math.max(0, Math.floor((r.x - rad) / gs)), cx1 = Math.min(gw - 1, Math.floor((r.x + rad) / gs));
       const cy0 = Math.max(0, Math.floor((r.y - rad) / gs)), cy1 = Math.min(this.gh - 1, Math.floor((r.y + rad) / gs));
@@ -261,8 +265,8 @@ const NAV = (() => {
         const c = G[cy * gw + cx]; if (c < 3) continue;
         const ox = (cx + 0.5) * gs, oy = (cy + 0.5) * gs, dc = hyp(r.x - ox, r.y - oy);
         const d = Math.max(dc - ROBOT.R, 0.04); if (d >= p.d0) continue;
-        const mag = p.krep * (c / 15) * (1 / d - 1 / p.d0) / (d * d) * gs;
-        const fx = mag * (r.x - ox) / dc, fy = mag * (r.y - oy) / dc;
+        const q = p.krep * (c / 15) * gs, mag = q * (1 / d - 1 / p.d0) / (d * d) * fg, mag2 = q * Math.pow(1 / d - 1 / p.d0, 2) * fg2;
+        const fx = mag * (r.x - ox) / dc + mag2 * gux, fy = mag * (r.y - oy) / dc + mag2 * guy;
         Fr.x += fx; Fr.y += fy; reps.push({ x: ox, y: oy, fx, fy });
       }
       let F = { x: Fa.x + Fr.x, y: Fa.y + Fr.y };
@@ -461,7 +465,23 @@ const NAV = (() => {
       for (let k = 0; k < n; k++) { let s = 0; for (let i = -l; i <= l; i++) s += (l + 1 - Math.abs(i)) * h[(k + i + n) % n]; hs[k] = s / (2 * l + 1); }
       const sec = a => (((Math.round(a / al)) % n) + n) % n;
       const kt = sec(Math.atan2(this.goal.y - r.y, this.goal.x - r.x)), kh = sec(r.th);
-      const free = Array.from(hs, x => x < p.tau);
+      // VFH+ (Ulrich, Borenstein 1998): екі шекті бинарлық гистограмма (гистерезис) τ_low = 0,6·τ, τ_high = τ
+      const tl = 0.6 * p.tau, pf = this.vfhPrev;
+      const bin = Array.from(hs, (x, k) => x > p.tau ? false : x < tl ? true : (pf ? pf[k] : x < p.tau));
+      this.vfhPrev = bin;
+      // Маскаланған гистограмма: бұрылу радиусы r = |v| / ω_max; сол/оң бұрылу шеңберін кедергі жапса, сол жақтағы бағыттар жабылады
+      const rr = Math.abs(r.v) / ROBOT.wmax, Rs = ROBOT.R + p.safety, ct = Math.cos(r.th), stt = Math.sin(r.th);
+      let eR = -Math.PI, eL = Math.PI;                       // рұқсат етілген салыстырмалы бұрыштар: [eR, eL]
+      const xr = rr * stt, yr = -rr * ct, xl = -rr * stt, yl = rr * ct;
+      for (let cy = Math.max(0, c0y); cy <= Math.min(gh - 1, c1y); cy++) for (let cx = Math.max(0, c0x); cx <= Math.min(gw - 1, c1x); cx++) {
+        if (G[cy * gw + cx] < 3) continue;
+        const x = (cx + 0.5) * gs - r.x, y = (cy + 0.5) * gs - r.y; if (hyp(x, y) > ws) continue;
+        const e = wrap(Math.atan2(y, x) - r.th);
+        if (e < 0 && e > eR && hyp(xr - x, yr - y) < rr + Rs) eR = e;      // оң бұрылу шеңбері жабық
+        if (e > 0 && e < eL && hyp(xl - x, yl - y) < rr + Rs) eL = e;      // сол бұрылу шеңбері жабық
+      }
+      const inMask = a => { const e = wrap(a - r.th); return e >= eR && e <= eL; };
+      const free = bin.map((f, k) => f && inMask(k * al));
       const cands = [];
       if (free.every(Boolean)) cands.push(kt);
       else if (free.some(Boolean)) {
