@@ -414,12 +414,13 @@ function drawSensors(now) {
   }
   // TRIG / ECHO уақыт диаграммасы
   const tw = fit(tgcv, tgctx), G = tgctx, W2 = tw.w, H2 = tw.h; G.clearRect(0, 0, W2, H2);
-  const d = sRead(sim, ph.i), far = d >= NAV.ROBOT.range, te = 2 * Math.min(d, NAV.ROBOT.range) / 343 * 1e6;
+  const pi = isTof(ph.i) ? (sim.slotI === 0 ? 4 : 0) : ph.i;   // TRIG/ECHO диаграммасы тек HC-SR04 үшін
+  const d = sRead(sim, pi), far = d >= NAV.ROBOT.range, te = 2 * Math.min(d, NAV.ROBOT.range) / 343 * 1e6;
   const L = 58, Rr = W2 - 12, Tmax = 25000, xs = v => L + v / Tmax * (Rr - L), prog = ph.p;
   G.font = '600 13px Archivo, system-ui, sans-serif'; G.textBaseline = 'middle';
   const rowT = 42, rowE = 74, hi = 14, cur = prog * Tmax;
   G.fillStyle = col['--ink']; G.textAlign = 'left';
-  G.fillText(far ? `${I18N[lang].s_dir[ph.i]}: > 4 м` : t('tg_cap', { s: I18N[lang].s_dir[ph.i], t: Math.round(te).toLocaleString('ru-RU'), d: fmt(d) }), 10, 13);
+  G.fillText(far ? `${I18N[lang].s_dir[pi]}: > 4 м` : t('tg_cap', { s: I18N[lang].s_dir[pi], t: Math.round(te).toLocaleString('ru-RU'), d: fmt(d) }), 10, 13);
   G.fillStyle = col['--mut']; G.fillText(t('tg_trig'), 10, rowT - 6); G.fillText(t('tg_echo'), 10, rowE - 6);
   const wave = (y, x0, x1, c) => {
     G.strokeStyle = c; G.lineWidth = 2.5; G.lineJoin = 'round'; G.beginPath(); G.moveTo(L, y);
