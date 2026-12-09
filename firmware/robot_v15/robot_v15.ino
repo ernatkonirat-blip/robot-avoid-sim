@@ -310,8 +310,10 @@ void sonarInit() {
 }
 // Лазерді қосу: I2C шинасы mpuInit()-те ашылады, сондықтан одан кейін шақырылады
 bool tofInit() {
-  tof.setBus(&Wire); tof.setTimeout(60);
-  if (!tof.init()) return false;
+  tof.setBus(&Wire); tof.setTimeout(500);              // init ішіндегі калибрлеу 60 мс-тан ұзақ, сондықтан 500 мс
+  bool ok = false;
+  for (int k = 0; k < 3 && !ok; k++) { ok = tof.init(); if (!ok) { Serial.printf("VL53L0X: %d-әрекет сәтсіз, қайталаймын\n", k + 1); delay(100); } }
+  if (!ok) return false;
   tof.setSignalRateLimit(0.1);                         // ұзақ режим: ~2 м-ге дейін
   tof.setVcselPulsePeriod(VL53L0X::VcselPeriodPreRange, 18);
   tof.setVcselPulsePeriod(VL53L0X::VcselPeriodFinalRange, 14);
