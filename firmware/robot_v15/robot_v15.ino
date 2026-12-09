@@ -140,6 +140,7 @@ void pwmWrite(int pin, int duty) {
 #endif
 }
 volatile int dirL = 0, dirR = 0;
+volatile uint8_t encSwap = 0;               // энкодерлерді моторлармен бірге ауыстыру (cfg.swapLR)
 int cmdL = 0, cmdR = 0;
 void channel(bool chanA, int p) {
   int en = chanA ? ENA : ENB, a = chanA ? IN1 : IN3, b = chanA ? IN2 : IN4;
@@ -151,6 +152,7 @@ void drive(int l, int r) {                 // l, r: −100…100 %, логика
   cmdL = constrain(l, -100, 100); cmdR = constrain(r, -100, 100);
   dirL = (cmdL > 0) - (cmdL < 0); dirR = (cmdR > 0) - (cmdR < 0);
   int pl = cfg.invL ? -cmdL : cmdL, pr = cfg.invR ? -cmdR : cmdR;
+  encSwap = cfg.swapLR;
   if (cfg.swapLR) { channel(true, pr); channel(false, pl); } else { channel(true, pl); channel(false, pr); }
 }
 void stopAll() { drive(0, 0); }
@@ -168,20 +170,31 @@ void driveVW(float v, float w) {           // (4)–(5): v, ω → сол/оң �
 volatile long ticksL = 0, ticksR = 0;
 volatile uint32_t lastL = 0, lastR = 0;
 const uint32_t DEBOUNCE_US = 1500;
-void IRAM_ATTR isrL() { uint32_t t = micros(); if (t - lastL > DEBOUNCE_US) { lastL = t; ticksL += (dirL >= 0 ? 1 : -1); } }
-void IRAM_ATTR isrR() { uint32_t t = micros(); if (t - lastR > DEBOUNCE_US) { lastR = t; ticksR += (dirR >= 0 ? 1 : -1); } }
+// swapLR = 1 болса, моторлармен бірге энкодерлер де ауысады: 14-пин физикалық оң жақты, 5-пин сол жақты санайды
+void IRAM_ATTR encTick(bool pinL) {
+  bool left = pinL != (bool)encSwap;
+  if (left) ticksL += (dirL >= 0 ? 1 : -1); else ticksR += (dirR >= 0 ? 1 : -1);
+}
+void IRAM_ATTR isrL() { uint32_t t = micros(); if (t - lastL > DEBOUNCE_US) { lastL = t; encTick(true); } }
+void IRAM_ATTR isrR() { uint32_t t = micros(); if (t - lastR > DEBOUNCE_US) { lastR = t; encTick(false); } }
 void readTicks(long &l, long &r) { noInterrupts(); l = ticksL; r = ticksR; interrupts(); }
 float mPerTick() { return 2.0 * PI * cfg.wheelR / cfg.slots; }
 
 // ================== MPU-6050 ==================
-const uint8_t MPU = 0x68;
+uint8_t MPU = 0x68;                         // AD0 бос/GND — 0x68, AD0 = 3,3 В — 0x69 (екеуін де тексереміз)
 bool imuOk = false;
 float gzBias = 0, yawDeg = 0, ax = 0, ay = 0, az = 0, gz = 0, tempC = 0;
 uint32_t lastImuUs = 0;
 void mpuWrite(uint8_t reg, uint8_t val) { Wire.beginTransmission(MPU); Wire.write(reg); Wire.write(val); Wire.endTransmission(); }
 bool mpuInit() {
   Wire.begin(SDA_PIN, SCL_PIN, 400000);
-  Wire.beginTransmission(MPU); if (Wire.endTransmission() != 0) return false;
+  Serial.print("I2C құрылғылары:");
+  int nI2c = 0;
+  for (uint8_t a = 1; a < 127; a++) { Wire.beginTransmission(a); if (Wire.endTransmission() == 0) { Serial.printf(" 0x%02X", a); nI2c++; } }
+  Serial.println(nI2c ? "   (0x68/0x69 — MPU-6050, 0x29 — VL53L0X)" : " ЖОҚ — SDA 21 / SCL 22 сымдарын тексер");
+  bool found = false;
+  for (uint8_t a : {0x68, 0x69}) { Wire.beginTransmission(a); if (Wire.endTransmission() == 0) { MPU = a; found = true; break; } }
+  if (!found) return false;
   mpuWrite(0x6B, 0x00); mpuWrite(0x1A, 0x03); mpuWrite(0x1B, 0x00); mpuWrite(0x1C, 0x00);
   delay(100); return true;
 }
