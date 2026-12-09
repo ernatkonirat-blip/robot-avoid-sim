@@ -10,10 +10,10 @@ const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;',
 const SA = [-90, -45, 0, 45, 90];
 const RA = [-60, -45, -30, -15, 0, 15, 30, 45, 60];   // радар бағыттары
 const hasRadar = d => Array.isArray(d.rb);
-// Физикалық сәулелер: [бұрыш, қашықтық]. Радары бар прошивкада — бүйірлер, артқы және радардың ағымдағы сәулесі.
+// Физикалық сәулелер: [бұрыш, қашықтық]. Радары бар прошивкада — бүйірлер және радардың (VL53L0X) ағымдағы сәулесі.
 function beams(d) {
   if (!hasRadar(d)) return d.s.map((v, i) => [SA[i], v]);
-  const b = [[-90, d.s[0]], [90, d.s[4]], [180, d.rr]], k = RA.indexOf(d.ra);
+  const b = [[-90, d.s[0]], [90, d.s[4]]], k = RA.indexOf(d.ra);
   if (d.cfg && d.cfg.radar === 0) b.push([0, d.s[2]]); else if (k >= 0) b.push([d.ra, d.rb[k]]);
   return b;
 }
@@ -432,7 +432,7 @@ const sc = d => d < 0 ? 'var(--mut)' : d < 0.35 ? 'var(--bad)' : d < 0.8 ? 'var(
 function buildSens() {
   const N = D().s_dir;
   const rad = S.tel && hasRadar(S.tel), ang = i => i === 5 ? '180°' : (SA[i] > 0 ? '+' : SA[i] < 0 ? '−' : '') + Math.abs(SA[i]) + '°';
-  $('lvSens').innerHTML = [4, 3, 2, 1, 0].concat(rad ? [5] : []).map(i => `<div class="lsrow"><span>${N[i]} <small style="color:var(--mut)">${ang(i)}${rad && i >= 1 && i <= 3 ? ' · ' + D().lv_radar_t : ''}</small></span><b class="v" id="lsd${i}">–</b><span class="v" id="lst${i}" style="color:var(--mut)">–</span><span class="meter"><i id="lsm${i}"></i></span></div>`).join('')
+  $('lvSens').innerHTML = [4, 3, 2, 1, 0].map(i => `<div class="lsrow"><span>${N[i]} <small style="color:var(--mut)">${ang(i)}${rad && i >= 1 && i <= 3 ? ' · ' + D().lv_radar_t : ''}</small></span><b class="v" id="lsd${i}">–</b><span class="v" id="lst${i}" style="color:var(--mut)">–</span><span class="meter"><i id="lsm${i}"></i></span></div>`).join('')
     + (rad ? `<p class="hint" id="lsra" style="margin:4px 0 0"></p>` : '');
   S.sensRad = rad;
 }
@@ -450,7 +450,7 @@ function mon() {
   $('lvEnc').textContent = d.tl + ' / ' + d.tr; $('lvMot').textContent = d.cl + ' / ' + d.cr;
   $('lvRes').innerHTML = d.tp != null ? t('lv_res_line', { tp: fmt(d.tp, 2), cpu: fmt(d.cpu, 1), heap: Math.round(d.heap / 1024), mem: fmt(d.mem / 1024, 1) }) : '';
   if (hasRadar(d) !== !!S.sensRad) buildSens();
-  const rows = d.s.map((v, i) => [i, v, d.te[i]]); if (hasRadar(d)) rows.push([5, d.rr, 0]);
+  const rows = d.s.map((v, i) => [i, v, d.te[i]]);
   if ($('lsra')) $('lsra').textContent = d.cfg && d.cfg.radar === 0 ? D().lv_radar_off : t('lv_radar_ang', { a: (d.ra > 0 ? '+' : '') + d.ra });
   rows.forEach(([i, v, te]) => {
     $('lsd' + i).textContent = v < 0 ? '> 4 м' : fmt(v) + ' м';
@@ -548,10 +548,10 @@ function render() {
   };
   if (!hasRadar(d)) d.s.forEach((v, i) => cone(SA[i], v, 15, 1));
   else {
-    cone(-90, d.s[0], 15, 1); cone(90, d.s[4], 15, 1); cone(180, d.rr, 15, 1);
+    cone(-90, d.s[0], 15, 1); cone(90, d.s[4], 15, 1);
     if (d.cfg && d.cfg.radar === 0) cone(0, d.s[2], 15, 1);
     else {
-      RA.forEach((ang, k) => cone(ang, d.rb[k], 7.5, 0.75));                  // радар секторлары
+      RA.forEach((ang, k) => cone(ang, d.rb[k], 4, 0.75));                    // радар секторлары (VL53L0X, тар сәуле)
       const a = th + d.ra * Math.PI / 180, ox = d.x + 0.11 * Math.cos(th), oy = d.y + 0.11 * Math.sin(th), k = RA.indexOf(d.ra), v = k >= 0 ? d.rb[k] : -1, L2 = (v > 0 ? Math.min(v, 4) : 1.2) * VS;
       g.strokeStyle = C['--sig']; g.lineWidth = 2; g.setLineDash([6, 5]); g.beginPath(); g.moveTo(sx(ox), sy(oy)); g.lineTo(sx(ox) + Math.cos(a) * L2, sy(oy) - Math.sin(a) * L2); g.stroke(); g.setLineDash([]);
     }

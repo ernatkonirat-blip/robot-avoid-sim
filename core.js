@@ -12,16 +12,18 @@ const NAV = (() => {
     return u;
   }
 
-  /* ---------- Робот: 4WD, skid-steer, ESP32 + L298N + 4×HC-SR04 (бүйірде 2, артта 1, алдында SG90 радар) ---------- */
+  /* ---------- Робот: 4WD, skid-steer, ESP32 + L298N + 2×HC-SR04 (бүйірде) + VL53L0X лазер SG90 радарда ---------- */
   const ROBOT = {
     R: 0.17,          // қоршаушы шеңбер радиусы, м (шасси 0.26 × 0.20 м)
     r: 0.0325,        // дөңгелек радиусы, м
     b: 0.17,          // сол/оң дөңгелек жұптары арасы, м
     vmax: 0.45, wmax: 2.6, amax: 0.9, alpha: 7.0,
     sonar: [-90, -45, 0, 45, 90].map(a => a * D2R),   // алгоритмдер көретін 5 «виртуал» бағыт
-    side: [-90, 90].map(a => a * D2R), rear: Math.PI, // бекітілген датчиктер
+    side: [-90, 90].map(a => a * D2R),                // бекітілген HC-SR04 датчиктері (артқы датчик жоқ)
     radar: [-60, -45, -30, -15, 0, 15, 30, 45, 60].map(a => a * D2R),   // SG90 радар бағыттары
-    slot: 0.05,       // бір өлшеу уақыты, с: кезек [артқы+радар, оң, артқы+радар, сол]
+    slot: 0.04,       // HC-SR04 бір өлшеу уақыты, с: кезек оң → сол
+    radStep: 0.075,   // радардың бір бағыты, с: серво бұрылуы 30 мс + VL53L0X өлшеуі 33 мс + күту
+    tof: { range: 1.8, cone: 2.5 * D2R, rmin: 0.03 },   // VL53L0X: ұзақ режим ~1,8 м, тар сәуле
     stale: 1.5,       // радар секторы осыдан ескі болса — есепке алынбайды, с
     sonarOff: 0.11,   // сенсор центрден қашықтығы
     zones: [0.15, 0.35, 0.60],   // қорғау аймақтары роботтың шетінен: 1 — қауіп, 2 — сақтық, 3 — байқау
@@ -146,7 +148,7 @@ const NAV = (() => {
       this.updMovers(0);
       this.read = new Array(5).fill(ROBOT.range);
       // физикалық өлшеулер: оң, сол, артқы; радар секторлары
-      this.side = [ROBOT.range, ROBOT.range]; this.rear = ROBOT.range;
+      this.side = [ROBOT.range, ROBOT.range]; this.rear = ROBOT.range; this.rclk = 0;   // rear — артқы датчик жоқ, әрқашан «бос»
       this.radD = new Array(9).fill(ROBOT.range); this.radT = new Array(9).fill(-1e9); this.radI = 4; this.radLast = 4; this.radDir = 1; this.slotI = 0; this.sclk = 0;
       this.prevRad = new Array(9).fill(-1); this.radP = new Array(9).fill(null); this.prevPhys = [-1, -1, -1]; this.pend = [];
       this.safe = { side: 0, until: -1, back: -1 };
@@ -195,20 +197,28 @@ const NAV = (() => {
       // картаға жазу: робот тез бұрылмаса ғана; кедергі — сол бағытта екі рет қатар бірдей өлшенсе (прошивкадағыдай)
       return { s, d };
     }
+    measureTof(rel) { // VL53L0X: тар сәуле, шу ~2 %; 1,8 м-ден алыс — шағылу жоқ
+      const s = this.beamPose(rel), T = ROBOT.tof; let d = Infinity;
+      for (const k of [-1, 0, 1]) d = Math.min(d, this.cast(s.x, s.y, s.a + k * T.cone));
+      if (d > T.range) return { s, d: ROBOT.range, none: true };
+      return { s, d: clamp(d + this.rand.gauss() * (0.004 + 0.02 * d), T.rmin, T.range) };
+    }
     radarAng() { return ROBOT.radar[this.radI]; }
-    slotRun() { // прошивкадағы кезек: [артқы+радар] → оң → [артқы+радар] → сол
-      const g = [2, 0, 2, 1][this.slotI], calm = Math.abs(this.rb.w) < 60 * D2R;
-      const push = (m, prev, tol) => { const hit = m.d < ROBOT.range - 0.05 && prev > 0 && prev < ROBOT.range && Math.abs(m.d - prev) < tol; if (calm) this.pend.push({ x: m.s.x, y: m.s.y, a: m.s.a, d: m.d, hit }); };
-      if (g === 2) {
-        const mr = this.measure(ROBOT.rear); push(mr, this.prevPhys[2], 0.10); this.prevPhys[2] = mr.d; this.rear = mr.d;
-        const k = this.radI, mk = this.measure(ROBOT.radar[k]); this.radLast = k; push(mk, this.prevRad[k], 0.15); this.prevRad[k] = mk.d;
-        this.radD[k] = mk.d; this.radT[k] = this.t;
-        this.radP[k] = mk.d < ROBOT.range - 0.05 ? { x: mk.s.x + mk.d * Math.cos(mk.s.a), y: mk.s.y + mk.d * Math.sin(mk.s.a) } : null;
-        this.radI += this.radDir; if (this.radI >= 8 || this.radI <= 0) this.radDir = -this.radDir;
-      } else {
-        const mi = this.measure(ROBOT.side[g]); push(mi, this.prevPhys[g], 0.10); this.prevPhys[g] = mi.d; this.side[g] = mi.d;
-      }
-      this.slotI = (this.slotI + 1) % 4;
+    slotRun() { // прошивкадағы кезек: HC-SR04 оң → сол (кедергі — сол бағытта екі рет қатар бірдей өлшенсе)
+      const g = this.slotI, calm = Math.abs(this.rb.w) < 60 * D2R;
+      const mi = this.measure(ROBOT.side[g]), prev = this.prevPhys[g];
+      const hit = mi.d < ROBOT.range - 0.05 && prev > 0 && prev < ROBOT.range && Math.abs(mi.d - prev) < 0.10;
+      if (calm) this.pend.push({ x: mi.s.x, y: mi.s.y, a: mi.s.a, d: mi.d, hit });
+      this.prevPhys[g] = mi.d; this.side[g] = mi.d;
+      this.slotI = (this.slotI + 1) % 2;
+      this.virtual();
+    }
+    radarRun() { // VL53L0X радар: бір бағытта бір өлшеу (лазер дәл — бірден картаға), сосын серво 15° бұрылады
+      const k = this.radI, mk = this.measureTof(ROBOT.radar[k]), calm = Math.abs(this.rb.w) < 60 * D2R; this.radLast = k;
+      if (calm) this.pend.push({ x: mk.s.x, y: mk.s.y, a: mk.s.a, d: mk.none ? ROBOT.tof.range : mk.d, hit: !mk.none });
+      this.radD[k] = mk.d; this.radT[k] = this.t;
+      this.radP[k] = mk.none ? null : { x: mk.s.x + mk.d * Math.cos(mk.s.a), y: mk.s.y + mk.d * Math.sin(mk.s.a) };
+      this.radI += this.radDir; if (this.radI >= 8 || this.radI <= 0) this.radDir = -this.radDir;
       this.virtual();
     }
     virtual() { // радар секторлары → −45°, 0°, +45° виртуал датчиктер (прошивкадағы zoneMin)
@@ -228,9 +238,10 @@ const NAV = (() => {
       this.read[1] = z(-60, -30); this.read[2] = z(-15, 15); this.read[3] = z(30, 60);
     }
     sense(init) {
-      if (init) { for (let k = 0; k < 40; k++) this.slotRun(); this.pend = []; return; }   // іске қосылғанда толық сканер (робот тұрып тұр)
-      this.sclk += this.dt;
+      if (init) { for (let k = 0; k < 20; k++) { this.slotRun(); this.radarRun(); } this.pend = []; return; }   // іске қосылғанда толық сканер (робот тұрып тұр)
+      this.sclk += this.dt; this.rclk += this.dt;
       while (this.sclk >= ROBOT.slot - 1e-9) { this.sclk -= ROBOT.slot; this.slotRun(); }
+      while (this.rclk >= ROBOT.radStep - 1e-9) { this.rclk -= ROBOT.radStep; this.radarRun(); }
     }
     hitPoint(i) { const s = this.sensorPose(i), d = this.read[i]; return { x: s.x + d * Math.cos(s.a), y: s.y + d * Math.sin(s.a), d }; }
 
@@ -323,13 +334,13 @@ const NAV = (() => {
       this.pend = [];
     }
 
-    // Датчик нүктелері робот жүйесінде: x — алға, y — солға (радар нүктелері + бүйір + артқы)
+    // Датчик нүктелері робот жүйесінде: x — алға, y — солға (радар нүктелері + бүйір)
     localPts() {
       const r = this.rb, c = Math.cos(r.th), sn = Math.sin(r.th), out = [];
       const add = (wx, wy) => { const dx = wx - r.x, dy = wy - r.y; out.push({ x: dx * c + dy * sn, y: -dx * sn + dy * c }); };
       for (let k = 0; k < 9; k++) { const P = this.radP[k]; if (P && this.t - this.radT[k] <= ROBOT.stale) add(P.x, P.y); }
       const own = (rel, d) => { if (d < ROBOT.range - 0.05) { const o = ROBOT.sonarOff + d; out.push({ x: o * Math.cos(rel), y: o * Math.sin(rel) }); } };
-      own(ROBOT.side[0], this.side[0]); own(ROBOT.side[1], this.side[1]); own(ROBOT.rear, this.rear);
+      own(ROBOT.side[0], this.side[0]); own(ROBOT.side[1], this.side[1]);
       return out;
     }
     /* ---------- 3 қорғау аймағы: роботтың шетінен ең жақын нүктеге дейін ---------- */
@@ -467,7 +478,7 @@ const NAV = (() => {
       let v = u.v, w = u.w;
       if (t < S.back) { if (rearBlocked) { v = 0; w = S.side * 1.2; } else { v = -0.08; w = S.side * 0.6; } return { v, w, safe: 'back' }; }
       if (gap < 0.05) {                                   // өте жақын: кері шегіну
-        S.back = t + 0.5; S.side = S.side || open;
+        S.back = t + 0.3; S.side = S.side || open;      // артқы датчик жоқ: тек қысқа (≈ 2 см) шегіну
         if (!this.lastAvoid || t - this.lastAvoid > 1.5) { this.lastAvoid = t; this.log('avoid', { d: gap }, 'warn'); }
         return { v: rearBlocked ? 0 : -0.08, w: rearBlocked ? S.side * 1.2 : 0, safe: 'back' };
       }

@@ -139,17 +139,22 @@ function paintRobot(g, px, py, ang, s, led, fire = -1, glow = 0, ra = 0) {
     g.fillStyle = '#b5121b'; g.fillRect(-0.005 * s, -0.055 * s, 0.045 * s, 0.035 * s);
     g.fillStyle = '#2f3237'; g.fillRect(-0.095 * s, 0.03 * s, 0.075 * s, 0.03 * s);
   }
-  // HC-SR04: оң, сол, артқы (бекітілген) және алдыңғы SG90 радардағы датчик
+  // HC-SR04: оң және сол (бекітілген); алдыңғы SG90 радарда — VL53L0X лазер модулі
   const sonarBox = (hl) => {
     g.fillStyle = '#2a6fb0'; g.beginPath(); g.roundRect(-0.009 * s, -0.024 * s, 0.018 * s, 0.048 * s, 0.004 * s); g.fill();
     if (s > 60) { g.fillStyle = '#d7dde4'; for (const e of [-0.012, 0.012]) { g.beginPath(); g.arc(0.003 * s, e * s, 0.0075 * s, 0, 7); g.fill(); } }
     if (hl) { g.strokeStyle = col['--sig']; g.lineWidth = Math.max(2, s * 0.006); g.beginPath(); g.roundRect(-0.013 * s, -0.028 * s, 0.026 * s, 0.056 * s, 0.006 * s); g.stroke(); }
   };
-  [NAV.ROBOT.side[0], NAV.ROBOT.side[1], NAV.ROBOT.rear].forEach(a => { g.save(); g.rotate(-a); g.translate(0.106 * s, 0); sonarBox(false); g.restore(); });
+  const tofBox = (hl) => {                                   // VL53L0X (GY-530): күлгін плата, ортасында лазер терезесі
+    g.fillStyle = '#5b2a86'; g.beginPath(); g.roundRect(-0.008 * s, -0.013 * s, 0.016 * s, 0.026 * s, 0.003 * s); g.fill();
+    if (s > 60) { g.fillStyle = '#111'; g.beginPath(); g.roundRect(0.001 * s, -0.005 * s, 0.006 * s, 0.01 * s, 0.001 * s); g.fill(); g.fillStyle = '#f0c419'; for (const e of [-0.009, 0.009]) { g.beginPath(); g.arc(-0.004 * s, e * s, 0.0022 * s, 0, 7); g.fill(); } }
+    if (hl) { g.strokeStyle = col['--sig']; g.lineWidth = Math.max(2, s * 0.006); g.beginPath(); g.roundRect(-0.012 * s, -0.017 * s, 0.024 * s, 0.034 * s, 0.005 * s); g.stroke(); }
+  };
+  [NAV.ROBOT.side[0], NAV.ROBOT.side[1]].forEach(a => { g.save(); g.rotate(-a); g.translate(0.106 * s, 0); sonarBox(false); g.restore(); });
   g.save(); g.translate(0.075 * s, 0);
   g.fillStyle = '#26292e'; g.beginPath(); g.roundRect(-0.022 * s, -0.016 * s, 0.03 * s, 0.032 * s, 0.004 * s); g.fill();   // SG90 корпусы
   g.fillStyle = '#e8e8e8'; g.beginPath(); g.arc(0, 0, 0.012 * s, 0, 7); g.fill();
-  g.rotate(-ra); g.translate(0.03 * s, 0); sonarBox(fire >= 0); g.restore();
+  g.rotate(-ra); g.translate(0.022 * s, 0); tofBox(fire >= 0); g.restore();
   const lr = Math.max(3.5, 0.026 * s);
   if (glow) { g.fillStyle = alpha(led, 0.25 + 0.2 * glow); g.beginPath(); g.arc(0.02 * s, 0.045 * s, lr * 2.2, 0, 7); g.fill(); }
   g.fillStyle = led; g.strokeStyle = '#fff'; g.lineWidth = 1.5; g.beginPath(); g.arc(0.02 * s, 0.045 * s, lr, 0, 7); g.fill(); g.stroke();
@@ -159,7 +164,7 @@ function paintRobot(g, px, py, ang, s, led, fire = -1, glow = 0, ra = 0) {
 }
 /* Датчиктің атылу фазасы: анимация 1,5 с циклмен, әр датчикке 0,3 с */
 const PING = 1.5;
-function pingPhase(now) { const ph = (now / 1000 % PING) / PING * 6; const i = Math.floor(ph); return { i, p: ph - i }; }   // 0–4 виртуал бағыттар, 5 — артқы
+function pingPhase(now) { const ph = (now / 1000 % PING) / PING * 5; const i = Math.floor(ph); return { i, p: ph - i }; }   // 0–4 виртуал бағыттар
 function ripple(g, x, y, a, d, p, s, c) { // a — экрандағы бағыт
   const cone = NAV.ROBOT.cone, out = p < 0.5, far = d >= NAV.ROBOT.range - 1e-3;
   const R = out ? (p / 0.5) * d : far ? -1 : d * (1 - (p - 0.5) / 0.5);
@@ -289,12 +294,12 @@ function draw(now = performance.now()) {
         g.strokeText(tx, lx, ly); g.fillStyle = c; g.fillText(tx, lx, ly);
       }
     };
-    fan(R.side[0], sim.side[0], R.cone, 1, true, ph.i === 0); fan(R.side[1], sim.side[1], R.cone, 1, true, ph.i === 4); fan(R.rear, sim.rear, R.cone, 1, true, ph.i === 5);
-    R.radar.forEach((a, k) => { const age = sim.t - sim.radT[k]; if (age <= R.stale) fan(a, sim.radD[k], 7.5 * NAV.D2R, 1 - age / R.stale * 0.7, false, false); });
+    fan(R.side[0], sim.side[0], R.cone, 1, true, ph.i === 0); fan(R.side[1], sim.side[1], R.cone, 1, true, ph.i === 4);
+    R.radar.forEach((a, k) => { const age = sim.t - sim.radT[k]; if (age <= R.stale) fan(a, Math.min(sim.radD[k], R.tof.range), 4 * NAV.D2R, 1 - age / R.stale * 0.7, false, false); });
     // радардың ағымдағы сәулесі
-    const k = sim.radLast, p0 = sim.beamPose(R.radar[k]), d = Math.min(sim.radD[k], 2.5);
+    const k = sim.radLast, p0 = sim.beamPose(R.radar[k]), d = Math.min(sim.radD[k], R.tof.range);
     g.strokeStyle = col['--sig']; g.lineWidth = 2; g.setLineDash([6, 5]); g.beginPath(); g.moveTo(X(p0.x), Y(p0.y)); g.lineTo(X(p0.x + Math.cos(p0.a) * d), Y(p0.y + Math.sin(p0.a) * d)); g.stroke(); g.setLineDash([]);
-    if (st.cam === 'follow') fan(R.radar[k], sim.radD[k], R.cone, 0, true, ph.i >= 1 && ph.i <= 3);
+    if (st.cam === 'follow') fan(R.radar[k], sim.radD[k], 4 * NAV.D2R, 0, true, false);
   }
   // 3 қорғау аймағы: роботтың шетінен 15 / 35 / 60 см
   if ($('L_sonar').checked) {
@@ -363,12 +368,13 @@ cv.addEventListener('click', e => {
 
 /* ===== датчиктер панелі ===== */
 const scv = $('scv'), sctx = scv.getContext('2d'), tgcv = $('tgcv'), tgctx = tgcv.getContext('2d');
-const SDEG = ['−90°', '−45°', '0°', '+45°', '+90°', '180°'];
-const sRead = (sim, i) => i === 5 ? sim.rear : sim.read[i];
+const SDEG = ['−90°', '−45°', '0°', '+45°', '+90°'];
+const sRead = (sim, i) => sim.read[i];
+const isTof = i => i >= 1 && i <= 3;   // алдыңғы 3 бағыт — VL53L0X радар
 function buildSensorRows() {
   const D = I18N[lang];
   $('srows').innerHTML = `<div class="srow" style="padding-top:0"><span class="nm" style="color:var(--mut);font-size:13px">${lang === 'kk' ? 'Датчик' : 'Датчик'}</span><span class="v" style="color:var(--mut);font-size:13px">d, м</span><span class="v" style="color:var(--mut);font-size:13px">t<sub>echo</sub>, мкс</span></div>` +
-    [4, 3, 2, 1, 0, 5].map(i => `<div class="srow" id="sr${i}"><span class="nm">${D.s_dir[i]}<small id="ss${i}">${SDEG[i]}</small></span><span class="v" id="sd${i}">0</span><span class="v" id="st${i}">0</span><span class="meter"><i id="sm${i}"></i></span></div>`).join('');
+    [4, 3, 2, 1, 0].map(i => `<div class="srow" id="sr${i}"><span class="nm">${D.s_dir[i]}<small id="ss${i}">${SDEG[i]}</small></span><span class="v" id="sd${i}">0</span><span class="v" id="st${i}">0</span><span class="meter"><i id="sm${i}"></i></span></div>`).join('');
 }
 function sensorState(d) { return d >= NAV.ROBOT.range ? t('s_free') : d < 0.35 ? t('s_danger') : d < 0.8 ? t('s_near') : t('s_far'); }
 function drawSensors(now) {
@@ -395,13 +401,13 @@ function drawSensors(now) {
       g.strokeText(tx, px, py); g.fillStyle = c; g.fillText(tx, px, py);
     }
   };
-  R.radar.forEach((a, k) => { const age = sim.t - sim.radT[k]; if (age <= R.stale) pfan(a, sim.radD[k], 7.5 * NAV.D2R, 1 - age / R.stale * 0.7, k === k0, k === k0); });
+  R.radar.forEach((a, k) => { const age = sim.t - sim.radT[k]; if (age <= R.stale) pfan(a, sim.radD[k], 4 * NAV.D2R, 1 - age / R.stale * 0.7, k === k0, k === k0); });
   pfan(R.side[0], sim.side[0], R.cone, 1, true, ph.i === 0); pfan(R.side[1], sim.side[1], R.cone, 1, true, ph.i === 4);
   paintRobot(g, cx, cy, Math.PI / 2, s * 2.2, col[ALG[st.algo].c], 1, 0.5 + 0.5 * Math.sin(now / 200), R.radar[k0]);
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < 5; i++) {
     const d = sRead(sim, i), te = 2 * Math.min(d, NAV.ROBOT.range) / 343 * 1e6;
-    $('sd' + i).textContent = d >= NAV.ROBOT.range ? '> 4' : fmt(d);
-    $('st' + i).textContent = d >= NAV.ROBOT.range ? '> 23 300' : Math.round(te).toLocaleString('ru-RU');
+    $('sd' + i).textContent = d >= NAV.ROBOT.range ? (isTof(i) ? '> 1,8' : '> 4') : fmt(d);
+    $('st' + i).textContent = isTof(i) ? (lang === 'kk' ? 'лазер' : 'лазер') : d >= NAV.ROBOT.range ? '> 23 300' : Math.round(te).toLocaleString('ru-RU');
     $('ss' + i).textContent = SDEG[i] + (i >= 1 && i <= 3 ? ' · ' + I18N[lang].lv_radar_t : '') + ' · ' + sensorState(d);
     const m = $('sm' + i); m.style.width = (Math.min(d, 4) / 4 * 100) + '%'; m.style.background = sonarColor(d);
     $('sr' + i).classList.toggle('fire', i === ph.i);
