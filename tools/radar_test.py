@@ -1,8 +1,8 @@
 """
-СӨЖ №3, 15-нұсқа — радарды, артқы датчикті және зуммерді компьютерден тексеру (Python)
+СӨЖ №3, 15-нұсқа — лазер радарын (VL53L0X + SG90), бүйір датчиктерді және зуммерді компьютерден тексеру (Python)
 Ернат Маратұлы, РиРС 23-11
 
-Робот прошивкасы: robot_v15.ino (радары бар жаңа нұсқа).
+Робот прошивкасы: robot_v15.ino (VL53L0X лазер радары бар нұсқа, артқы датчик жоқ).
 Бұл файл motor_test.py-мен бір папкада тұруы керек (байланыс бөлігін сол жерден алады).
 
 Орнату (бір рет):
@@ -56,7 +56,7 @@ async def hold(link, a):
 
 
 async def main():
-    ap = argparse.ArgumentParser(description="Радар, артқы датчик және зуммер сынағы (robot_v15)")
+    ap = argparse.ArgumentParser(description="Лазер радары, бүйір датчиктер және зуммер сынағы (robot_v15)")
     ap.add_argument("--port", help="USB порт, мысалы COM5. Берілмесе — Bluetooth")
     a = ap.parse_args()
 
@@ -117,21 +117,14 @@ async def main():
         await hold(link, 0)
 
         # 3. Радар датчигі
-        print("\n▸ 3. Радар датчигі (алдыңғы HC-SR04)")
+        print("\n▸ 3. Лазер датчигі (VL53L0X, радарда)")
         await ainput("   Роботтың АЛДЫНА 20–30 см қашықтыққа қолыңды не кітап қой, сосын Enter бас...")
         m = await watch(link, "Радар 0°", lambda t: t["rb"][4])
         ok = m is not None and 0.1 < m < 0.5
-        res.append(("Радар датчигі", ok, f"медиана {fmt(m).strip()}" + ("" if ok else " — TRIG 18, ECHO 35, бөлгіш және 5 В қорегін тексер")))
+        res.append(("Лазер датчигі", ok, f"медиана {fmt(m).strip()}" + ("" if ok else " — VL53L0X: SDA 21, SCL 22, VIN 3,3 В, GND; Serial Monitor-да «VL53L0X лазер: дайын» шықты ма?")))
 
-        # 4. Артқы датчик
-        print("\n▸ 4. Артқы датчик")
-        await ainput("   Енді роботтың АРТЫНА 20–30 см қашықтыққа қолыңды қой, сосын Enter бас...")
-        m = await watch(link, "Артқы 180°", lambda t: t.get("rr"))
-        ok = m is not None and 0.1 < m < 0.5
-        res.append(("Артқы датчик", ok, f"медиана {fmt(m).strip()}" + ("" if ok else " — TRIG 18, ECHO 36 (VP) сымдарын тексер")))
-
-        # 5. Бүйір датчиктер
-        print("\n▸ 5. Бүйір датчиктер")
+        # 4. Бүйір датчиктер
+        print("\n▸ 4. Бүйір датчиктер (HC-SR04)")
         await ainput("   Роботтың СОЛ жағына 20–30 см қашықтыққа қолыңды қой, сосын Enter бас...")
         m = await watch(link, "Сол +90°", lambda t: t["s"][4], 4)
         ok = m is not None and 0.1 < m < 0.5
@@ -141,15 +134,15 @@ async def main():
         ok = m is not None and 0.1 < m < 0.5
         res.append(("Оң датчик", ok, f"медиана {fmt(m).strip()}" + ("" if ok else " — TRIG 16, ECHO 34")))
 
-        # 6. Сканер
-        print("\n▸ 6. Радар сканері: 4 с бойы −60°…+60° аралығын сканерлейді (қолыңды ал)")
+        # 5. Сканер
+        print("\n▸ 5. Радар сканері: 4 с бойы −60°…+60° аралығын сканерлейді (қолыңды ал)")
         await link.send({"c": "srv"})
         await asyncio.sleep(4.0)
         rb = link.tel["rb"]
         print("   бұрыш:  " + " ".join(f"{x:+5d}°" for x in RA))
         print("   қашық.: " + " ".join(f"{x:5.2f}" if x > 0 else "  жоқ" for x in rb))
         seen = sum(1 for x in rb if x > 0)
-        res.append(("Радар сканері", seen >= 3, f"{seen}/9 бағыт өлшенді" + ("" if seen >= 3 else " — серво бұрылмай тұр ма?")))
+        res.append(("Радар сканері", seen >= 3, f"{seen}/9 бағыт өлшенді" + ("" if seen >= 3 else " — серво бұрылмай тұр ма? Лазер 1,8 м-ден алысты көрмейді: алдына кедергілер қой")))
 
     except Exception as e:
         print(f"\nБАЙЛАНЫС ҮЗІЛДІ: {e}")
