@@ -1,6 +1,6 @@
 /*
   СӨЖ №3, 15-нұсқа — толық робот: APF, VFH, Bug2 автоматты режимде
-  ESP32 + L298N + 4 DC мотор (4WD) + MPU-6050 + 2 × LM393 + 4 × HC-SR04 (біреуі SG90 радарда) + RGB LED + зуммер
+  ESP32 + L298N + 4 DC мотор (4WD) + MPU-6050 + 2 × LM393 + 2 × HC-SR04 (бүйірде) + VL53L0X лазер (SG90 радарда) + RGB LED + зуммер
   Ернат Маратұлы, РиРС 23-11
 
   Басқару жолдары (бәрі бір JSON командаларын қолданады):
@@ -22,7 +22,9 @@
     LM393  сол DO 14, оң DO 5           | MPU-6050 SDA 21, SCL 22
     HC-SR04 (ECHO-ға 1 кОм + 2 кОм бөлгіш):
        оң бүйір (−90°)  TRIG 16, ECHO 34      сол бүйір (+90°) TRIG 23, ECHO 13
-       артқы (180°)     TRIG 18, ECHO 36      алдыңғы радар    TRIG 18 (артқымен ортақ), ECHO 35
+    VL53L0X лазер (алдыңғы радар, SG90 үстінде): SDA 21, SCL 22 (MPU-6050-пен ортақ I2C), VIN 3,3 В, GND
+       Кітапхана: Library Manager → «VL53L0X» (Pololu)
+    Артқы датчик жоқ (GPIO 18, 35, 36 бос)
     SG90 серво (радар) сигнал 17, қорек LM2596 5 В | Зуммер 19 (транзистор не 100 Ом арқылы)
     RGB LED (ортақ катод, 220 Ом) R 15, G 2, B 12
 */
@@ -30,6 +32,7 @@
 
 #include <Wire.h>
 #include <Preferences.h>
+#include <VL53L0X.h>
 #if USE_WIFI
 #include <WiFi.h>
 #include <WebServer.h>
@@ -54,10 +57,11 @@ const int ENC_L = 14, ENC_R = 5, SDA_PIN = 21, SCL_PIN = 22;
 const int LED_R = 15, LED_G = 2, LED_B = 12;
 const int NS = 5;                                   // алгоритмдер көретін 5 «виртуал» датчик
 const float SONAR_ANG[NS] = {-90, -45, 0, 45, 90};  // −45, 0, +45 — радар секторларынан құралады
-// Физикалық датчиктер: 0 оң бүйір, 1 сол бүйір, 2 артқы, 3 радар
+// Физикалық датчиктер: 0 оң бүйір (HC-SR04), 1 сол бүйір (HC-SR04), 2 артқы (жоқ, әрқашан −1), 3 радар (VL53L0X лазер)
 const int NP = 4;
-const int P_TRIG[NP] = {16, 23, 18, 18};
-const int P_ECHO[NP] = {34, 13, 36, 35};
+const int P_TRIG[NP] = {16, 23, -1, -1};             // тек 0, 1 — ультрадыбыстық
+const int P_ECHO[NP] = {34, 13, -1, -1};
+const int NUS = 2;                                  // HC-SR04 саны
 const int SERVO_PIN = 17, BUZ_PIN = 19;
 const int NRB = 9;                                  // радар бағыттары: −60…+60°, қадам 15°
 const float RAD_ANG[NRB] = {-60, -45, -30, -15, 0, 15, 30, 45, 60};
@@ -228,16 +232,19 @@ inline void markSeen(int k) { seenB[k >> 3] |= (1 << (k & 7)); }
 inline bool isSeen(int k) { return seenB[k >> 3] & (1 << (k & 7)); }
 int seenCount = 0;
 int cellIdx(float x, float y) { int cx = (int)floor((x + GO) / GS), cy = (int)floor((y + GO) / GS); return (cx < 0 || cy < 0 || cx >= GN || cy >= GN) ? -1 : cy * GN + cx; }
-void himmUpdate(float angDeg, float d, bool hit) {   // d < 0: шағылу жоқ; hit = false: сенімсіз өлшеу — тек бос жолды тазалау
+void himmUpdate(float angDeg, float d, bool hit, float maxR = 2.5f) {   // d < 0: шағылу жоқ; hit = false: сенімсіз өлшеу — тек бос жолды тазалау
   float a = theta() + angDeg * DEG_TO_RAD, sx = px + SONAR_OFF * cos(a), sy = py + SONAR_OFF * sin(a);
-  float dd = d < 0 ? SONAR_MAX : (hit ? d : max(0.0f, d - 0.15f)), lim = min(dd, 2.5f);
+  float dd = d < 0 ? SONAR_MAX : (hit ? d : max(0.0f, d - 0.15f)), lim = min(dd, maxR);
   for (float t = 0.05; t < lim - 0.06; t += GS * 0.9) { int k = cellIdx(sx + t * cos(a), sy + t * sin(a)); if (k >= 0) { if (!isSeen(k)) { markSeen(k); seenCount++; } if (grid[k] > 0) grid[k]--; } }
   if (hit && d > 0 && d < 2.5) { int k = cellIdx(sx + d * cos(a), sy + d * sin(a)); if (k >= 0) { if (!isSeen(k)) { markSeen(k); seenCount++; } grid[k] = min(15, grid[k] + 3); } }
 }
 
-// ================== 4 × HC-SR04 + SG90 радар ==================
-// Кезек: [артқы+радар] → оң → [артқы+радар] → сол. Артқы мен радар қарама-қарсы қарайды, сондықтан TRIG ортақ.
-const uint32_t SONAR_TIMEOUT_US = 25000, SONAR_GAP_MS = 10, SERVO_SETTLE_MS = 45;
+// ================== 2 × HC-SR04 (бүйір) + VL53L0X лазер SG90 радарда ==================
+// HC-SR04: кезек оң → сол (әрқайсысы өз TRIG-і). Лазер өз бетімен үздіксіз өлшейді, оны бөлек tofStep() оқиды.
+const uint32_t SONAR_TIMEOUT_US = 25000, SONAR_GAP_MS = 10;
+const uint32_t TOF_BUDGET_MS = 33;                     // VL53L0X бір өлшеу уақыты
+const uint32_t SERVO_SETTLE_MS = 30;                   // SG90 15°-қа бұрылу уақыты
+const float TOF_MAX = 1.8;                             // лазердің сенімді қашықтығы, м (ұзақ режим)
 volatile uint32_t eRise[NP], eFall[NP]; volatile bool eDone[NP];
 float sonarD[NS]; uint32_t sonarT[NS];                 // виртуал датчиктер (алгоритмдер үшін)
 float physD[NP]; uint32_t physT[NP];                   // физикалық өлшеулер
@@ -247,9 +254,9 @@ const uint32_t RAD_STALE = 1500;                       // осыдан ескі 
 inline float wrapRad(float a) { while (a > PI) a -= 2 * PI; while (a < -PI) a += 2 * PI; return a; }
 int radIdx = 4, radDir = 1; uint32_t servoMovedMs = 0;
 int radHold = -999;                                    // тексеру: радарды бір бұрышта ұстау (−999 — сканер)
-float rearD = -1;
+float rearD = -1;                                      // артқы датчик жоқ
 uint32_t sonarTrigUs = 0, sonarNextMs = 0; bool sonarWaiting = false; int slot = 0;
-const int SLOTS[4] = {2, 0, 2, 1};                     // 2 — артқы+радар тобы, 0 — оң, 1 — сол
+VL53L0X tof; bool tofOk = false; uint32_t tofPollMs = 0;
 void IRAM_ATTR echoIsr(void* arg) {
   int k = (int)(intptr_t)arg; uint32_t t = micros();
   if (digitalRead(P_ECHO[k])) eRise[k] = t; else if (eRise[k] && !eDone[k]) { eFall[k] = t; eDone[k] = true; }
@@ -279,20 +286,29 @@ void radarHold(int a) {                                // a = −999 — ска�
   else servoDeg(cfg2.radar ? RAD_ANG[radIdx] : 0);
 }
 void sonarInit() {
-  for (int k = 0; k < NP; k++) {
-    pinMode(P_TRIG[k], OUTPUT); digitalWrite(P_TRIG[k], LOW); pinMode(P_ECHO[k], INPUT); physD[k] = -1; physT[k] = 0;
+  for (int k = 0; k < NP; k++) { physD[k] = -1; physT[k] = 0; }
+  for (int k = 0; k < NUS; k++) {
+    pinMode(P_TRIG[k], OUTPUT); digitalWrite(P_TRIG[k], LOW); pinMode(P_ECHO[k], INPUT);
     attachInterruptArg(digitalPinToInterrupt(P_ECHO[k]), echoIsr, (void*)(intptr_t)k, CHANGE);
   }
   for (int i = 0; i < NS; i++) { sonarD[i] = -1; sonarT[i] = 0; }
   for (int b = 0; b < NRB; b++) { radD[b] = -1; radMs[b] = 0; radOk[b] = false; }
   servoInit(); radIdx = 4; servoDeg(0);
 }
-int groupOf(int g, int* ks) { if (g == 2) { ks[0] = 2; ks[1] = 3; return 2; } ks[0] = g; return 1; }
-void sonarFire(int g) {
-  int ks[2], n = groupOf(g, ks);
-  for (int j = 0; j < n; j++) { int k = ks[j]; eRise[k] = 0; eFall[k] = 0; eDone[k] = false; }
-  int tp = P_TRIG[ks[0]];
-  digitalWrite(tp, LOW); delayMicroseconds(2); digitalWrite(tp, HIGH); delayMicroseconds(10); digitalWrite(tp, LOW);
+// Лазерді қосу: I2C шинасы mpuInit()-те ашылады, сондықтан одан кейін шақырылады
+bool tofInit() {
+  tof.setBus(&Wire); tof.setTimeout(60);
+  if (!tof.init()) return false;
+  tof.setSignalRateLimit(0.1);                         // ұзақ режим: ~2 м-ге дейін
+  tof.setVcselPulsePeriod(VL53L0X::VcselPeriodPreRange, 18);
+  tof.setVcselPulsePeriod(VL53L0X::VcselPeriodFinalRange, 14);
+  tof.setMeasurementTimingBudget(TOF_BUDGET_MS * 1000);
+  tof.startContinuous(0);                              // үздіксіз өлшеу, нәтижені блоктамай оқимыз
+  return true;
+}
+void sonarFire(int k) {
+  eRise[k] = 0; eFall[k] = 0; eDone[k] = false;
+  digitalWrite(P_TRIG[k], LOW); delayMicroseconds(2); digitalWrite(P_TRIG[k], HIGH); delayMicroseconds(10); digitalWrite(P_TRIG[k], LOW);
   sonarTrigUs = micros(); sonarWaiting = true;
 }
 // Радар нүктелері роботтың ағымдағы орнына қайта есептеледі: робот бұрылса немесе жылжыса,
@@ -304,7 +320,7 @@ float zoneMin(float a0, float a1, uint32_t& te) {
     float dx = radPx[b] - px, dy = radPy[b] - py, rel = wrapRad(atan2(dy, dx) - th) * RAD_TO_DEG;
     if (rel >= a0 - 7.5 && rel <= a1 + 7.5) { float d = max(0.02f, (float)hypot(dx, dy) - SONAR_OFF); if (m < 0 || d < m) m = d; }
   }
-  if (m > 0) te = (uint32_t)(m * 2 / 343.0e-6);
+  if (m > 0) te = (uint32_t)(m * 2 / 343.0e-6);        // сайттағы «мкс» бағаны үшін баламалы уақыт
   return m;
 }
 void updateVirtual() {
@@ -315,50 +331,53 @@ void updateVirtual() {
     sonarD[2] = zoneMin(-15, 15, sonarT[2]);
     sonarD[3] = zoneMin(30, 60, sonarT[3]);
   } else { sonarD[1] = sonarD[3] = -1; sonarT[1] = sonarT[3] = 0; sonarD[2] = physD[3]; sonarT[2] = physT[3]; }
-  rearD = physD[2];
+  rearD = -1;
 }
-static float prevP[NP] = {-1, -1, -1, -1}, prevRad[NRB] = {-1, -1, -1, -1, -1, -1, -1, -1, -1};
+static float prevP[NP] = {-1, -1, -1, -1};
+// ---- HC-SR04: оң → сол ----
 void sonarStep() {
-  int g = SLOTS[slot];
+  int k = slot;
   if (sonarWaiting) {
-    int ks[2], n = groupOf(g, ks); bool all = true;
-    for (int j = 0; j < n; j++) all &= eDone[ks[j]];
-    if (all || micros() - sonarTrigUs > SONAR_TIMEOUT_US + 2000) {
-      bool calm = fabs(gz) < 60;                     // тез бұрылғанда картаға жазбау
-      for (int j = 0; j < n; j++) {
-        int k = ks[j]; uint32_t te = eDone[k] ? eFall[k] - eRise[k] : 0;
-        float d = (eDone[k] && te > 100 && te < SONAR_TIMEOUT_US) ? te * 343.0e-6 / 2.0 : -1;
-        physD[k] = d; physT[k] = d > 0 ? te : 0;
-        if (k == 3) {                                  // радар
-          float a = radarAng();
-          if (cfg2.radar) {
-            radD[radIdx] = d; radMs[radIdx] = millis();
-            float aw = theta() + a * DEG_TO_RAD;
-            radOk[radIdx] = d > 0 && d < 3.9;
-            if (radOk[radIdx]) { radPx[radIdx] = px + (SONAR_OFF + d) * cos(aw); radPy[radIdx] = py + (SONAR_OFF + d) * sin(aw); }
-          }
-          float pv = cfg2.radar ? prevRad[radIdx] : prevP[3];
-          bool ok = d > 0 && pv > 0 && fabs(d - pv) < 0.15;   // бір бағытта екі рет қатар бірдей болса ғана кедергі
-          if (calm) himmUpdate(a, d, ok);
-          if (cfg2.radar) prevRad[radIdx] = d; else prevP[3] = d;
-        } else {
-          float a = k == 0 ? -90 : k == 1 ? 90 : 180;
-          bool ok = d > 0 && prevP[k] > 0 && fabs(d - prevP[k]) < 0.10;
-          if (calm) himmUpdate(a, d, ok);
-          prevP[k] = d;
-        }
-      }
-      if (g == 2 && cfg2.radar && radHold == -999) {   // келесі радар бағытына бұру
-        radIdx += radDir; if (radIdx >= NRB - 1 || radIdx <= 0) radDir = -radDir;
-        servoDeg(RAD_ANG[radIdx]);
-      }
+    if (eDone[k] || micros() - sonarTrigUs > SONAR_TIMEOUT_US + 2000) {
+      bool calm = fabs(gz) < 60;                       // тез бұрылғанда картаға жазбау
+      uint32_t te = eDone[k] ? eFall[k] - eRise[k] : 0;
+      float d = (eDone[k] && te > 100 && te < SONAR_TIMEOUT_US) ? te * 343.0e-6 / 2.0 : -1;
+      physD[k] = d; physT[k] = d > 0 ? te : 0;
+      float a = k == 0 ? -90 : 90;
+      bool ok = d > 0 && prevP[k] > 0 && fabs(d - prevP[k]) < 0.10;
+      if (calm) himmUpdate(a, d, ok);
+      prevP[k] = d;
       updateVirtual();
-      sonarWaiting = false; sonarNextMs = millis() + SONAR_GAP_MS; slot = (slot + 1) % 4;
+      sonarWaiting = false; sonarNextMs = millis() + SONAR_GAP_MS; slot = (slot + 1) % NUS;
     }
-  } else if ((int32_t)(millis() - sonarNextMs) >= 0) {
-    if (g == 2 && millis() - servoMovedMs < SERVO_SETTLE_MS) return;   // серво әлі бұрылып жатыр
-    sonarFire(g);
+  } else if ((int32_t)(millis() - sonarNextMs) >= 0) sonarFire(k);
+}
+// ---- VL53L0X радар: серво бұрылып болғаннан кейін басталған өлшеуді ғана қабылдаймыз ----
+void tofStep() {
+  if (!tofOk || millis() - tofPollMs < 4) return;
+  tofPollMs = millis();
+  if ((tof.readReg(VL53L0X::RESULT_INTERRUPT_STATUS) & 0x07) == 0) return;   // жаңа нәтиже әлі жоқ
+  uint16_t mm = tof.readReg16Bit(VL53L0X::RESULT_RANGE_STATUS + 10);
+  tof.writeReg(VL53L0X::SYSTEM_INTERRUPT_CLEAR, 0x01);
+  uint32_t now = millis();
+  bool scan = cfg2.radar && radHold == -999;
+  if (scan && now - servoMovedMs < SERVO_SETTLE_MS + TOF_BUDGET_MS) return;    // өлшеу серво қозғалып тұрғанда басталды
+  float d = (mm > 20 && mm < 8000 && mm / 1000.0f <= TOF_MAX) ? mm / 1000.0f : -1;   // 8190/8191 — шағылу жоқ
+  physD[3] = d; physT[3] = d > 0 ? (uint32_t)(d * 2 / 343.0e-6) : 0;
+  float a = radarAng();
+  bool calm = fabs(gz) < 60;
+  if (cfg2.radar) {
+    radD[radIdx] = d; radMs[radIdx] = now;
+    float aw = theta() + a * DEG_TO_RAD;
+    radOk[radIdx] = d > 0;
+    if (radOk[radIdx]) { radPx[radIdx] = px + (SONAR_OFF + d) * cos(aw); radPy[radIdx] = py + (SONAR_OFF + d) * sin(aw); }
   }
+  if (calm) himmUpdate(a, d, d > 0, TOF_MAX);         // лазер дәл: бір өлшеу жеткілікті
+  if (scan) {                                          // келесі радар бағытына бұру
+    radIdx += radDir; if (radIdx >= NRB - 1 || radIdx <= 0) radDir = -radDir;
+    servoDeg(RAD_ANG[radIdx]);
+  }
+  updateVirtual();
 }
 void radarSet(bool on) { cfg2.radar = on; if (!on) { radIdx = 4; servoDeg(0); } }
 
@@ -649,10 +668,10 @@ void safetyLayer(float &v, float &w) {
     if (fabs(x) < 0.16) { if (y > 0) sideL = min(sideL, y); else sideR = min(sideR, -y); }
   });
   safeGap = gap;
-  bool rearBlocked = gapB < 0.06; int open = lOpen >= rOpen ? 1 : -1;
+  bool rearBlocked = gapB < 0.06; int open = lOpen >= rOpen ? 1 : -1;   // артқы датчик жоқ: артқа тек қысқа (0,3 с ≈ 2 см) шегінеміз
   if (millis() < backUntil) { if (rearBlocked) { v = 0; w = avoidSide * 1.2; } else { v = -0.08; w = avoidSide * 0.6; } return; }   // кері шегіну
   if (gap < 0.05) {                                                           // өте жақын
-    backUntil = millis() + 500; if (!avoidSide) avoidSide = open;
+    backUntil = millis() + 300; if (!avoidSide) avoidSide = open;
     v = rearBlocked ? 0 : -0.08; w = rearBlocked ? avoidSide * 1.2 : 0;
     static uint32_t aMs = 0; if (millis() - aMs > 1500) { aMs = millis(); event("avoid", gap); }
     return;
@@ -1281,6 +1300,8 @@ void setup() {
   sonarInit(); buzInit();
   imuOk = mpuInit();
   if (imuOk) { Serial.println("MPU-6050: калибрлеу 2 с, қозғалтпа"); calibrateGyro(); } else Serial.println("ҚАТЕ: MPU-6050 табылмады");
+  tofOk = tofInit();
+  Serial.println(tofOk ? "VL53L0X лазер: дайын" : "ҚАТЕ: VL53L0X табылмады (SDA 21, SCL 22, VIN 3,3 В тексер)");
 #if USE_WIFI
   if (cfg.link) {                                                          // Wi-Fi режимі
     setupWifi(); setupWeb();
@@ -1302,7 +1323,7 @@ void loop() {
   if (linkRestartMs && millis() > linkRestartMs) ESP.restart();
   updateImu();
   updateOdometry();
-  sonarStep();
+  sonarStep(); tofStep();
   if (millis() - ctrlMs >= 50) {                                    // басқару циклі 20 Гц
     ctrlMs = millis();
     obstacleWatch();
